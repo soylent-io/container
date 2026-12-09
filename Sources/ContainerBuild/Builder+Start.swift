@@ -71,7 +71,11 @@ extension Builder {
             )
         }
 
+        #if arch(arm64)
         let builderPlatform = ContainerizationOCI.Platform(arch: "arm64", os: "linux", variant: "v8")
+        #else
+        let builderPlatform = ContainerizationOCI.Platform(arch: "amd64", os: "linux")
+        #endif
 
         var targetEnvVars: [String] = []
         if let buildkitColors = ProcessInfo.processInfo.environment["BUILDKIT_COLORS"] {
@@ -152,7 +156,8 @@ extension Builder {
             }
         }
 
-        let useRosetta = containerSystemConfig.build.rosetta
+        // Rosetta exists only on Apple silicon; elsewhere the builder emulates with QEMU.
+        let useRosetta = containerSystemConfig.build.rosetta && ContainerizationOCI.Platform.current.architecture == "arm64"
         let shimArguments = [
             "--debug",
             "--vsock",
