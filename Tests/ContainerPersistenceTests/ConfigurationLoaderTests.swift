@@ -85,7 +85,7 @@ struct ConfigurationLoaderTests {
         try await TemporaryStorage.withTempDir { tempDir in
             let path = tempDir.appending("nonexistent.toml")
             let config: ContainerSystemConfig = try await ConfigurationLoader.load(configurationFiles: [path])
-            #expect(config.build.rosetta == true)
+            #expect(config.build.rosetta == BuildConfig.defaultRosetta)
             #expect(config.build.cpus == 2)
             #expect(config.build.memory == BuildConfig.defaultMemory)
             #expect(config.container.cpus == 4)
@@ -183,7 +183,7 @@ struct ConfigurationLoaderTests {
 
             let config: ContainerSystemConfig = try await ConfigurationLoader.load(configurationFiles: [tmpFile])
             #expect(config.build.cpus == 16)
-            #expect(config.build.rosetta == true)
+            #expect(config.build.rosetta == BuildConfig.defaultRosetta)
             #expect(config.build.memory == BuildConfig.defaultMemory)
             #expect(config.container.cpus == 4)
             #expect(config.container.memory == ContainerConfig.defaultMemory)
@@ -268,7 +268,7 @@ struct ConfigurationLoaderTests {
 
             let config: ContainerSystemConfig = try await ConfigurationLoader.load(configurationFiles: [tmpFile])
             #expect(config.build.cpus == 4)
-            #expect(config.build.rosetta == true)
+            #expect(config.build.rosetta == BuildConfig.defaultRosetta)
         }
     }
 
@@ -288,7 +288,7 @@ struct ConfigurationLoaderTests {
             try Self.writeToml("", to: tmpFile)
 
             let config: ContainerSystemConfig = try await ConfigurationLoader.load(configurationFiles: [tmpFile])
-            #expect(config.build.rosetta == true)
+            #expect(config.build.rosetta == BuildConfig.defaultRosetta)
             #expect(config.build.cpus == 2)
             #expect(config.container.cpus == 4)
             #expect(config.registry.domain == "docker.io")
@@ -536,7 +536,7 @@ struct ConfigurationLoaderTests {
         let config: ContainerSystemConfig = try await ConfigurationLoader.load(
             configurationFiles: [FilePath("/nonexistent/a.toml"), FilePath("/nonexistent/b.toml")]
         )
-        #expect(config.build.rosetta == true)
+        #expect(config.build.rosetta == BuildConfig.defaultRosetta)
         #expect(config.build.cpus == 2)
     }
 
