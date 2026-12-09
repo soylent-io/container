@@ -28,6 +28,9 @@ BUILD_VOLUME := cluster-shim-build
 # The node VMs run the host's architecture.
 ARCH ?= $(subst arm64,aarch64,$(shell uname -m))
 SWIFT_SDK := $(ARCH)-swift-linux-musl
+# SWIFT_SDKS_PATH: install and find Swift SDKs there instead of SwiftPM's default.
+SWIFT_SDKS_PATH ?=
+SWIFT_SDKS_PATH_FLAG := $(if $(SWIFT_SDKS_PATH),--swift-sdks-path $(SWIFT_SDKS_PATH))
 SCRATCH_PATH ?= .build/linux
 DEST_DIR ?= /usr/local/
 # Runs only the install step with elevated rights. Set SUDO= for a writable DEST_DIR.
@@ -85,15 +88,15 @@ build:
 # first command builds that module before the full build needs it.
 .PHONY: build-native
 build-native:
-	@swift build -c release --swift-sdk $(SWIFT_SDK) --scratch-path $(SCRATCH_PATH) --target NIOFoundationCompat
-	@swift build -c release --swift-sdk $(SWIFT_SDK) --scratch-path $(SCRATCH_PATH) -Xlinker -s
+	@swift build -c release $(SWIFT_SDKS_PATH_FLAG) --swift-sdk $(SWIFT_SDK) --scratch-path $(SCRATCH_PATH) --target NIOFoundationCompat
+	@swift build -c release $(SWIFT_SDKS_PATH_FLAG) --swift-sdk $(SWIFT_SDK) --scratch-path $(SCRATCH_PATH) -Xlinker -s
 	@mkdir -p bin
-	@cp "$$(swift build -c release --swift-sdk $(SWIFT_SDK) --scratch-path $(SCRATCH_PATH) --show-bin-path)/cluster-shim" bin/cluster-shim
+	@cp "$$(swift build -c release $(SWIFT_SDKS_PATH_FLAG) --swift-sdk $(SWIFT_SDK) --scratch-path $(SCRATCH_PATH) --show-bin-path)/cluster-shim" bin/cluster-shim
 
 # Installs the Static Linux SDK for build-native.
 .PHONY: linux-sdk
 linux-sdk:
-	@swift sdk install $(SWIFT_SDK_URL) --checksum $(SWIFT_SDK_CHECKSUM)
+	@swift sdk install $(SWIFT_SDK_URL) --checksum $(SWIFT_SDK_CHECKSUM) $(SWIFT_SDKS_PATH_FLAG)
 
 # Fetches repository $(2) at commit $(3) into $(1) under the repository root,
 # inside the build image. Skips the fetch when $(1) is already at $(3).

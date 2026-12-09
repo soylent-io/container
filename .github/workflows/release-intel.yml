@@ -2,13 +2,17 @@ name: Release (Intel)
 
 # Builds the x86_64 installer package on the self-hosted Intel Mac and
 # publishes it as a draft prerelease. Tags and manual runs only: the
-# self-hosted runner never runs code from pull requests.
+# self-hosted runner never runs code from pull requests. A push to
+# intel-host (the default branch) builds only cluster-shim, which fills the
+# caches that tag runs can restore.
 
 permissions:
   contents: read
 
 on:
   push:
+    branches:
+      - intel-host
     tags:
       - "[0-9]+.[0-9]+.[0-9]+-multiarch.*"
   workflow_dispatch:
@@ -25,15 +29,39 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
 
       - name: Install system dependencies
-        run: apt-get update && apt-get install -y make
+        run: apt-get update && apt-get install -y git-restore-mtime make
+
+      # Unchanged sources keep their last-commit mtime, so the cached build
+      # sees them as up to date (a checkout stamps every file with "now").
+      - name: Restore file mtimes
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE" && git restore-mtime
+
+      # Restored, not reinstalled: a fresh install gives the SDK new mtimes,
+      # which makes SwiftPM rebuild everything in the cached build.
+      - name: Cache Static Linux SDK
+        id: sdk
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .swift-sdks
+          key: swift-sdk-x86_64-${{ hashFiles('cluster-shim/Makefile') }}
 
       - name: Install Static Linux SDK
-        run: make -C cluster-shim linux-sdk
+        if: steps.sdk.outputs.cache-hit != 'true'
+        run: make -C cluster-shim linux-sdk SWIFT_SDKS_PATH=$GITHUB_WORKSPACE/.swift-sdks
+
+      - name: Cache cluster-shim build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: cluster-shim/.build
+          key: cluster-shim-x86_64-${{ hashFiles('cluster-shim/Makefile', 'cluster-shim/Package.resolved') }}-${{ hashFiles('cluster-shim/Package.swift', 'cluster-shim/Sources/**') }}
+          restore-keys: cluster-shim-x86_64-${{ hashFiles('cluster-shim/Makefile', 'cluster-shim/Package.resolved') }}-
 
       - name: Build cluster-shim (static musl, x86_64)
-        run: make -C cluster-shim build-native ARCH=x86_64
+        run: make -C cluster-shim build-native ARCH=x86_64 SWIFT_SDKS_PATH=$GITHUB_WORKSPACE/.swift-sdks
 
       - name: Upload cluster-shim
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -44,12 +72,17 @@ jobs:
 
   package:
     name: Build installer package (x86_64)
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
     needs: clusterShim
     timeout-minutes: 90
     runs-on: [self-hosted, macos-intel]
     steps:
+      # The runner keeps its workspace: without `git clean`, .build survives and
+      # unchanged files keep their mtimes, so SwiftPM builds incrementally.
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          clean: false
 
       - name: Download cluster-shim
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -69,7 +102,7 @@ jobs:
           APPLE_API_KEY_ID: ${{ vars.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER: ${{ vars.APPLE_API_ISSUER }}
         run: |
-          mkdir -p outputs
+          rm -rf outputs && mkdir -p outputs
           if [ -n "$APPLE_CERTIFICATE_P12" ]; then
             scripts/sign-release.sh CLUSTER_SHIM_BINARY=.local/cluster-shim/cluster-shim RELEASE_VERSION="$VERSION"
             mv bin/release/container-installer-signed.pkg "outputs/container-$VERSION-x86_64-installer-signed.pkg"
