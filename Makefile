@@ -298,6 +298,11 @@ dsym:
 test: build-tests
 	@$(SWIFT) test --skip-build -c $(BUILD_CONFIGURATION) $(SWIFT_CONFIGURATION) --skip TestCLI --skip IntegrationTests $(if $(strip $(FILTER)),--filter '$(strip $(FILTER))')
 
+# Release package with Developer ID signatures, notarized and stapled (see dot.env).
+.PHONY: release-signed
+release-signed:
+	@scripts/sign-release.sh RELEASE_VERSION=$(RELEASE_VERSION) $(if $(CLUSTER_SHIM_BINARY),CLUSTER_SHIM_BINARY=$(CLUSTER_SHIM_BINARY))
+
 .PHONY: install-kernel
 install-kernel:
 	@echo Stopping system before installing kernel

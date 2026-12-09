@@ -57,11 +57,26 @@ jobs:
           name: cluster-shim
           path: .local/cluster-shim
 
+      # Signed and notarized when the signing secrets exist (scripts/push-signing-secrets.sh), else unsigned.
       - name: Build package
+        env:
+          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_INSTALLER_P12: ${{ secrets.APPLE_INSTALLER_P12 }}
+          APPLE_INSTALLER_PASSWORD: ${{ secrets.APPLE_INSTALLER_PASSWORD }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          APPLE_API_KEY_ID: ${{ vars.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ vars.APPLE_API_ISSUER }}
         run: |
-          make release CLUSTER_SHIM_BINARY=.local/cluster-shim/cluster-shim RELEASE_VERSION="$VERSION"
           mkdir -p outputs
-          mv bin/release/container-installer-unsigned.pkg "outputs/container-$VERSION-x86_64.pkg"
+          if [ -n "$APPLE_CERTIFICATE_P12" ]; then
+            scripts/sign-release.sh CLUSTER_SHIM_BINARY=.local/cluster-shim/cluster-shim RELEASE_VERSION="$VERSION"
+            mv bin/release/container-installer-signed.pkg "outputs/container-$VERSION-x86_64-installer-signed.pkg"
+          else
+            make release CLUSTER_SHIM_BINARY=.local/cluster-shim/cluster-shim RELEASE_VERSION="$VERSION"
+            mv bin/release/container-installer-unsigned.pkg "outputs/container-$VERSION-x86_64-installer-unsigned.pkg"
+          fi
 
       - name: Upload package
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
