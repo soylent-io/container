@@ -1,0 +1,81 @@
+name: CI (Intel)
+
+# Builds and unit-tests container for x86_64 Macs on GitHub's macos-15-intel.
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches:
+      - intel-host
+  pull_request:
+    branches:
+      - intel-host
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build and unit-test (macOS x86_64)
+    timeout-minutes: 120
+    runs-on: macos-15-intel
+    env:
+      SWIFT_VERSION: 6.3.3
+      XCODE: /Applications/Xcode_26.3.app
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      # Unchanged sources keep their last-commit mtime, so the cached build
+      # sees them as up to date (a checkout stamps every file with "now").
+      - name: Restore file mtimes
+        run: |
+          git log --pretty=format:%ct --name-only | python3 -c '
+          import os, sys
+          seen, t = set(), None
+          for line in sys.stdin:
+              line = line.rstrip("\n")
+              if line.isdigit(): t = int(line)
+              elif line and line not in seen:
+                  seen.add(line)
+                  if os.path.isfile(line): os.utime(line, (t, t))
+          '
+
+      # Upstream builds with Swift 6.3; the image's newest Xcode has 6.2. The
+      # swift.org toolchain uses Xcode's macOS SDK.
+      - name: Select Xcode
+        run: sudo xcode-select -s "$XCODE"
+
+      - name: Cache Swift toolchain
+        id: toolchain
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/Library/Developer/Toolchains/swift-${{ env.SWIFT_VERSION }}-RELEASE.xctoolchain
+          key: swift-toolchain-macos-${{ env.SWIFT_VERSION }}
+
+      - name: Install Swift toolchain
+        if: steps.toolchain.outputs.cache-hit != 'true'
+        run: |
+          pkg="swift-$SWIFT_VERSION-RELEASE-osx.pkg"
+          curl -fsSLO "https://download.swift.org/swift-$SWIFT_VERSION-release/xcode/swift-$SWIFT_VERSION-RELEASE/$pkg"
+          pkgutil --check-signature "$pkg" | grep -q "Developer ID Installer: Swift Open Source"
+          installer -pkg "$pkg" -target CurrentUserHomeDirectory
+          rm "$pkg"
+
+      - name: Set Swift path
+        run: echo "SWIFT=$HOME/Library/Developer/Toolchains/swift-$SWIFT_VERSION-RELEASE.xctoolchain/usr/bin/swift" >> "$GITHUB_ENV"
+
+      - name: Cache build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .build
+          key: container-debug-${{ env.SWIFT_VERSION }}-${{ hashFiles('Package.resolved') }}-${{ hashFiles('Package.swift', 'Sources/**', 'Plugins/**', 'Tests/**') }}
+          restore-keys: container-debug-${{ env.SWIFT_VERSION }}-${{ hashFiles('Package.resolved') }}-
+
+      - name: Build
+        run: make build SWIFT="$SWIFT"
+
+      - name: Unit tests
+        run: make test SWIFT="$SWIFT"
