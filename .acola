@@ -1,0 +1,2 @@
+# acola: directories that stay on the build host.
+output_dirs = [".build", "cluster-shim/.build"]
