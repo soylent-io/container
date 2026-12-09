@@ -47,6 +47,12 @@ identity() {
 }
 app_id="$(identity "Developer ID Application")"
 installer_id="$(identity "Developer ID Installer")"
+if [[ -z "$app_id" || -z "$installer_id" ]]; then
+  # Names and validity only (no secrets), to show why an identity is not valid.
+  echo "keychain search list:" >&2; security list-keychains -d user >&2 || true
+  echo "identities in the signing keychain (including invalid ones):" >&2
+  security find-identity "$KEYCHAIN" >&2 || true
+fi
 [[ -n "$app_id" ]] || { echo "error: no Developer ID Application identity for team $APPLE_TEAM_ID" >&2; exit 1; }
 [[ -n "$installer_id" ]] || { echo "error: no Developer ID Installer identity for team $APPLE_TEAM_ID" >&2; exit 1; }
 
