@@ -4,6 +4,11 @@ name: Release (Intel)
 # a tag, publishes it as a draft prerelease. A push to intel-host (the default
 # branch) builds unsigned, which fills the caches that tag runs can restore.
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # A newer push replaces an older run; tag runs publish and are never cut short.
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
 permissions:
   contents: read
 
