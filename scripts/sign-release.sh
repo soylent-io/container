@@ -34,6 +34,9 @@ base64 --decode <<<"$APPLE_INSTALLER_P12" >"$work/installer.p12"
 security import "$work/app.p12" -k "$KEYCHAIN" -P "${APPLE_CERTIFICATE_PASSWORD:-}" -T /usr/bin/codesign >/dev/null
 security import "$work/installer.p12" -k "$KEYCHAIN" -P "${APPLE_INSTALLER_PASSWORD:-}" -T /usr/bin/productsign >/dev/null
 rm -f "$work/app.p12" "$work/installer.p12"
+# Apple's Developer ID intermediate: without it a user whose keychains lack it (such as
+# a CI runner's) cannot build the chain, and the identities are not valid.
+security import signing/DeveloperIDG2CA.cer -k "$KEYCHAIN" >/dev/null
 security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kc_password" "$KEYCHAIN" >/dev/null
 # codesign and productsign find identities only in the search list; restored on exit.
 security list-keychains -d user -s "$KEYCHAIN" ${SEARCH_LIST[@]+"${SEARCH_LIST[@]}"}
