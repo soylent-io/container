@@ -67,10 +67,10 @@ Resources and image used for the builder VM that runs `container build`.
 
 | Key       | Type        | Default                                              | Description                                                                 |
 |-----------|-------------|------------------------------------------------------|-----------------------------------------------------------------------------|
-| `rosetta` | `Bool`      | `true`                                               | Whether the builder VM uses Rosetta translation for non-native architectures. |
+| `rosetta` | `Bool`      | `true` (Apple silicon), `false` (Intel)              | Whether the builder VM uses Rosetta translation for non-native architectures. Rosetta exists only on Apple silicon; on Intel the builder emulates with QEMU. |
 | `cpus`    | `Int`       | `2`                                                  | CPU count for the builder VM.                                              |
 | `memory`  | [MemorySize](#memorysize-format)  | `"2048mb"`                                           | RAM allocation for the builder VM. |
-| `image`   | `String`    | `ghcr.io/apple/container-builder-shim/builder:<tag>` | Reference for the builder image. The tag segment is taken from the project's bundled `container-builder-shim` version. |
+| `image`   | `String`    | `ghcr.io/soylent-io/container-builder-shim/builder:<tag>` | Reference for the builder image. The tag segment is taken from the project's bundled `container-builder-shim` version. |
 
 To prevent the use of Rosetta translation during container builds on a Mac with Apple
 silicon, set `rosetta = false`:
@@ -112,7 +112,7 @@ See [Networking: Set default DNS settings for containers](./networking.md#set-de
 
 ## `[kernel]`
 
-Guest kernel used when launching container VMs. Defaults change per release as kernels are bumped — check the [source](../Sources/ContainerPersistence/ContainerSystemConfig.swift) for current values.
+Guest kernel used when launching container VMs. Defaults change per release as kernels are bumped — check the [source](../Sources/ContainerPersistence/ContainerSystemConfig.swift) for current values. The defaults below are Apple silicon's; on Intel they are kata's amd64 package and its bzImage: `binaryPath` `opt/kata/share/kata-containers/vmlinuz-6.18.56-208-debug`, `url` `…/4.3.1/kata-static-4.3.1-amd64.tar.zst`, `digest` `sha256:1463a2b86845f4d3d8e87f2f764ec59856fc0fee3520967a79ade32762be2e97`.
 
 | Key          | Type      | Default                                                                                                | Description                                                                  |
 |--------------|-----------|--------------------------------------------------------------------------------------------------------|------------------------------------------------------------------------------|
@@ -139,7 +139,7 @@ Default subnets used when creating networks without explicit `--subnet` / `--sub
 
 | Key     | Type     | Default                                                | Description                                                                                              |
 |---------|----------|--------------------------------------------------------|----------------------------------------------------------------------------------------------------------|
-| `image` | `String` | `ghcr.io/apple/containerization/vminit:<tag>`     | Reference for the `vminitd` image used to boot container VMs. The tag segment is taken from the project's bundled `containerization` version.  |
+| `image` | `String` | `ghcr.io/soylent-io/containerization/vminit:<tag>`     | Reference for the `vminitd` image used to boot container VMs. The tag segment is taken from the project's bundled `containerization` version.  |
 
 ## `[plugin.<id>]`
 
