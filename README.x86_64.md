@@ -40,6 +40,17 @@ image `ghcr.io/soylent-io/container-builder-shim/builder`, both multi-platform. 
 on Intel must be a bzImage (`vmlinuz`): Virtualization.framework on Intel does not boot an ELF
 `vmlinux`.
 
+## Other changes from upstream
+
+These apply on Apple silicon too.
+
+- **vmnet bridges stay pinned** (apple/container#2357 by thomasjm, with fixes). Each network
+  holds one vmnet interface for its lifetime, so vmnet doesn't destroy its bridge and reuse it
+  for another network (apple/container#2051). A recycled bridge can wedge macOS Internet
+  Sharing, after which every `container` command hangs until it is restarted
+  (apple/container#2275). Idle networks keep their bridge, routes and NAT rules up. The network
+  helper stops the interface on every exit, within a few seconds.
+
 ## Build
 
 As upstream ([BUILDING.md](./BUILDING.md)), natively on the Intel Mac, with these differences:
