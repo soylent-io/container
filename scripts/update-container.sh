@@ -16,6 +16,9 @@
 set -uo pipefail
 
 INSTALL_DIR="/usr/local"
+# The fork that publishes this build's packages, with one per architecture.
+CONTAINER_REPO="${CONTAINER_REPO:-soylent-io/container}"
+ARCH=$(uname -m)
 OPTS=0
 LATEST=false
 VERSION=
@@ -98,7 +101,10 @@ error() { echo "Error: $*" >&2; exit 1; }
 
 # Determine the release URL and version
 if [[ "$LATEST" == true ]]; then
-    RELEASE_URL="https://api.github.com/repos/apple/container/releases/latest"
+    # The fork publishes prereleases, which releases/latest skips.
+    RELEASE_URL=$(curl -fsSL "https://api.github.com/repos/$CONTAINER_REPO/releases?per_page=30" |
+        jq -r 'first(.[] | select(.draft | not)) | .url')
+    [[ -n "$RELEASE_URL" && "$RELEASE_URL" != null ]] || error "No release found in $CONTAINER_REPO"
     RELEASE_VERSION=$(curl -fsSL "$RELEASE_URL" | jq -r '.tag_name')
     if check_installed_version "$RELEASE_VERSION" && [[ "$FORCE" != true ]]; then
         echo "Container is already on latest version $RELEASE_VERSION (use -f to force update)"
@@ -107,7 +113,7 @@ if [[ "$LATEST" == true ]]; then
         echo "Updating to latest version $RELEASE_VERSION"
     fi
 elif [[ -n "$VERSION" ]]; then
-    RELEASE_URL="https://api.github.com/repos/apple/container/releases/tags/$VERSION"
+    RELEASE_URL="https://api.github.com/repos/$CONTAINER_REPO/releases/tags/$VERSION"
     RELEASE_VERSION="$VERSION"
     if check_installed_version "$RELEASE_VERSION" && [[ "$FORCE" != true ]]; then
         echo "Container is already on version $RELEASE_VERSION (use -f to force update)"
@@ -122,10 +128,15 @@ RELEASE_JSON=$(curl -fsSL "$RELEASE_URL") || {
     error $([[ "$LATEST" == true ]] && echo "Failed fetching latest release" || echo "Release '$VERSION' not found")
 }
 
-# Possible package names
-SIGNED_PRIMARY_PKG="container-installer-signed.pkg"
+# Possible package names: this architecture's, else the arch-less (arm64) name.
+if [[ "$ARCH" == arm64 ]]; then
+    SIGNED_PRIMARY_PKG="container-installer-signed.pkg"
+    UNSIGNED_PRIMARY_PKG="container-installer-unsigned.pkg"
+else
+    SIGNED_PRIMARY_PKG="container-$RELEASE_VERSION-$ARCH-installer-signed.pkg"
+    UNSIGNED_PRIMARY_PKG="container-$RELEASE_VERSION-$ARCH-installer-unsigned.pkg"
+fi
 SIGNED_FALLBACK_PKG="container-$RELEASE_VERSION-installer-signed.pkg"
-UNSIGNED_PRIMARY_PKG="container-installer-unsigned.pkg"
 UNSIGNED_FALLBACK_PKG="container-$RELEASE_VERSION-installer-unsigned.pkg"
 
 # Find the signed package
