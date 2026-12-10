@@ -1,0 +1,60 @@
+name: Set up a macOS build
+description: >-
+  Restores file mtimes for incremental cached builds, selects Xcode, and installs
+  the swift.org toolchain named by .swift-version. Sets SWIFT_VERSION, IMAGE_VERSION
+  (the cache key of builds) and SWIFT.
+inputs:
+  xcode:
+    description: Xcode whose macOS SDK the toolchain uses
+    default: /Applications/Xcode_26.3.app
+runs:
+  using: composite
+  steps:
+    # Unchanged sources keep their last-commit mtime, so the cached build sees
+    # them as up to date (a checkout stamps every file with "now"). Needs the
+    # full history (fetch-depth: 0).
+    - name: Restore file mtimes
+      shell: bash
+      run: |
+        git log --pretty=format:%ct --name-only | python3 -c '
+        import os, sys
+        seen, t = set(), None
+        for line in sys.stdin:
+            line = line.rstrip("\n")
+            if line.isdigit(): t = int(line)
+            elif line and line not in seen:
+                seen.add(line)
+                if os.path.isfile(line): os.utime(line, (t, t))
+        '
+
+    # Upstream builds with Swift 6.3; the image's newest Xcode has 6.2. The
+    # swift.org toolchain uses Xcode's macOS SDK.
+    - name: Select Xcode
+      shell: bash
+      run: |
+        sudo xcode-select -s "${{ inputs.xcode }}"
+        echo "SWIFT_VERSION=$(cat .swift-version)" >> "$GITHUB_ENV"
+        # The intel pool mixes image versions, whose SDKs differ: a build cached
+        # on one image recompiles everything on another.
+        echo "IMAGE_VERSION=${ImageVersion:-self-hosted}" >> "$GITHUB_ENV"
+
+    - name: Cache Swift toolchain
+      id: toolchain
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/Library/Developer/Toolchains/swift-${{ env.SWIFT_VERSION }}-RELEASE.xctoolchain
+        key: swift-toolchain-macos-${{ env.SWIFT_VERSION }}
+
+    - name: Install Swift toolchain
+      if: steps.toolchain.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        pkg="swift-$SWIFT_VERSION-RELEASE-osx.pkg"
+        curl -fsSLO "https://download.swift.org/swift-$SWIFT_VERSION-release/xcode/swift-$SWIFT_VERSION-RELEASE/$pkg"
+        pkgutil --check-signature "$pkg" | grep -q "Developer ID Installer: Swift Open Source"
+        installer -pkg "$pkg" -target CurrentUserHomeDirectory
+        rm "$pkg"
+
+    - name: Set Swift path
+      shell: bash
+      run: echo "SWIFT=$HOME/Library/Developer/Toolchains/swift-$SWIFT_VERSION-RELEASE.xctoolchain/usr/bin/swift" >> "$GITHUB_ENV"
