@@ -9,7 +9,7 @@ fork, whose `README.x86_64.md` and `openspec/reference/intel-host/` hold the det
 
 - An Intel Mac with hardware virtualization (`sysctl kern.hv_support` prints 1) and macOS 26.
   Tested on a 2020 MacBook Pro (Core i5) with macOS 26.7. macOS 15 is untested.
-- Internet access on first start, to download the kernel (about 1 GB) and the images.
+- Internet access on first start, to download the kernel (about 10 MB) and the images.
 
 ## Install
 
@@ -29,7 +29,7 @@ fork, whose `README.x86_64.md` and `openspec/reference/intel-host/` hold the det
 
 | | Apple silicon | Intel |
 |---|---|---|
-| Default kernel | kata 4.3.1 arm64, `vmlinux-6.18.56-208-debug` | kata 4.3.1 amd64, `vmlinuz-6.18.56-208-debug` (bzImage) |
+| Default kernel | Linux 6.18.67 arm64, `vmlinux` | Linux 6.18.67 amd64, `vmlinuz` (bzImage) |
 | Containers | `linux/arm64`; `linux/amd64` with Rosetta | `linux/amd64` only |
 | `container build` | arm64; amd64 with Rosetta | amd64; other platforms (`--arch arm64`) with QEMU, slower |
 | `[build] rosetta` | `true` | `false`; Rosetta does not exist on Intel |
@@ -39,6 +39,22 @@ Images, on both: the init image `ghcr.io/soylent-io/containerization/vminit` and
 image `ghcr.io/soylent-io/container-builder-shim/builder`, both multi-platform. A custom kernel
 on Intel must be a bzImage (`vmlinuz`): Virtualization.framework on Intel does not boot an ELF
 `vmlinux`.
+
+## Other changes from upstream
+
+These apply on Apple silicon too.
+
+- **Kernel with `CONFIG_INET_DIAG`.** The default kernel is Containerization's own
+  (`kernel/config-*`, Linux 6.18.67), published with the
+  [soylent-io/containerization](https://github.com/soylent-io/containerization/releases)
+  `-multiarch` releases, instead of Kata's. Kata's lacks `CONFIG_INET_DIAG`, so Lima's guest
+  agent finds no listening ports and forwards none (lima-vm/lima#5992). Upstream:
+  apple/containerization#1046, apple/container#2632, kata-containers/kata-containers#14669.
+  `container system start` installs a kernel only when none is installed: after upgrading, run
+  `container system kernel set --recommended`. The old kernel stays in the kernels directory
+  until you delete it. If your `[kernel]` config, merged across its files, sets `binaryPath` or
+  `url`, it must set all three keys (`binaryPath`, `url`, `digest`): the defaults name the new
+  archive.
 
 ## Build
 

@@ -88,12 +88,11 @@ Memory defaults to half of host memory. The home-mount can be `rw` (default), `r
 A container machine supports nested virtualization. The requirements for this to work are:
 
 1. Apple Silicon **M3 or later** with **macOS 15 or later**.
-2. A Linux kernel with CONFIG_KVM=y enabled. The default kernel does not support this.
+2. A Linux kernel with CONFIG_KVM=y enabled. The recommended kernel has it, unless your `[kernel]` config pins another kernel (after upgrading, install it with `container system kernel set --recommended`); `--kernel` selects another one.
 
 ```bash
 container machine create \
     --virtualization \
-    --kernel /path/to/vmlinux-kvm \
     --name kvm-dev \
     alpine:latest
 
@@ -104,7 +103,7 @@ container machine run -n kvm-dev -- ls -l /dev/kvm
 Options can be toggled on an existing container machine.
 
 ```bash
-container machine set -n dev virtualization=true kernel=/path/to/vmlinux-kvm
+container machine set -n dev virtualization=true
 container machine stop dev
 container machine run -n dev -- ls -l /dev/kvm
 

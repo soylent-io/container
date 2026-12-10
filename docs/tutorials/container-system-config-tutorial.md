@@ -89,9 +89,9 @@ memory = "4gb"
 domain = "test"
 
 [kernel]
-binaryPath = "opt/kata/share/kata-containers/vmlinux-6.18.15-186"
-url = "https://github.com/kata-containers/kata-containers/releases/download/3.28.0/kata-static-3.28.0-arm64.tar.zst"
-digest = "sha256:f63d54507d1f18635d94475077e4c2330de4d8e05cedf25f7c38f063b0e66a91"
+binaryPath = "vmlinux-6.18.67-cz-0.60.0-multiarch.2"
+url = "https://github.com/soylent-io/containerization/releases/download/0.60.0-multiarch.2/kernel-6.18.67-cz-0.60.0-multiarch.2-arm64.tar.zst"
+digest = "sha256:06367b96a48a3361ed100c51676baa34a926f0cf352f9cc7c5faa41e63a767ad"
 
 [network]
 

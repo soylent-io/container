@@ -208,19 +208,26 @@ final public class VminitConfig: Codable, Sendable {
 }
 
 final public class KernelConfig: Codable, Sendable {
-    // Virtualization.framework boots the uncompressed image on arm64 and only
-    // the bzImage (vmlinuz) on x86_64.
+    // Containerization's kernel (kernel/config-*), published with a soylent-io/containerization
+    // release. Kata's lacks CONFIG_INET_DIAG, which Lima's guest agent needs to find listening
+    // ports (lima-vm/lima#5992). `kernelTag` is that release, bumped by hand with the digests,
+    // independently of `scVersion`.
+    // Virtualization.framework boots the compressed image (bzImage, vmlinuz) on x86_64 and the
+    // uncompressed one (vmlinux) on arm64.
+    private static let kernelTag = "0.60.0-multiarch.2"
+    private static let release = "6.18.67-cz-\(kernelTag)"
     #if arch(x86_64)
-    public static let defaultBinaryPath = "opt/kata/share/kata-containers/vmlinuz-6.18.56-208-debug"
-    public static let defaultURL: URL =
-        URL(string: "https://github.com/kata-containers/kata-containers/releases/download/4.3.1/kata-static-4.3.1-amd64.tar.zst")!
-    public static let defaultDigest = "sha256:1463a2b86845f4d3d8e87f2f764ec59856fc0fee3520967a79ade32762be2e97"
+    private static let image = "vmlinuz"
+    private static let arch = "x86_64"
+    public static let defaultDigest = "sha256:b7aa4d30d4a7f76e7bfab594674cafeb766a2c88ac9756e5c5c20fd8df85fce9"
     #else
-    public static let defaultBinaryPath = "opt/kata/share/kata-containers/vmlinux-6.18.56-208-debug"
-    public static let defaultURL: URL =
-        URL(string: "https://github.com/kata-containers/kata-containers/releases/download/4.3.1/kata-static-4.3.1-arm64.tar.zst")!
-    public static let defaultDigest = "sha256:2c5bf7cde334ad5307d482f45cceda496f91c9b6b96f5278c47f4f4eac1bbae6"
+    private static let image = "vmlinux"
+    private static let arch = "arm64"
+    public static let defaultDigest = "sha256:06367b96a48a3361ed100c51676baa34a926f0cf352f9cc7c5faa41e63a767ad"
     #endif
+    public static let defaultBinaryPath = "\(image)-\(release)"
+    public static let defaultURL = URL(
+        string: "https://github.com/soylent-io/containerization/releases/download/\(kernelTag)/kernel-\(release)-\(arch).tar.zst")!
 
     private enum CodingKeys: String, CodingKey {
         case binaryPath

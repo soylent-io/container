@@ -31,9 +31,9 @@ memory = "1gb"
 domain = "test"
 
 [kernel]
-binaryPath = "opt/kata/share/kata-containers/vmlinux-6.18.56-208-debug"
-url = "https://github.com/kata-containers/kata-containers/releases/download/4.3.1/kata-static-4.3.1-arm64.tar.zst"
-digest = "sha256:2c5bf7cde334ad5307d482f45cceda496f91c9b6b96f5278c47f4f4eac1bbae6"
+binaryPath = "vmlinux-6.18.67-cz-0.60.0-multiarch.2"
+url = "https://github.com/soylent-io/containerization/releases/download/0.60.0-multiarch.2/kernel-6.18.67-cz-0.60.0-multiarch.2-arm64.tar.zst"
+digest = "sha256:06367b96a48a3361ed100c51676baa34a926f0cf352f9cc7c5faa41e63a767ad"
 
 [network]
 
@@ -113,13 +113,13 @@ See [Networking: Set default DNS settings for containers](./networking.md#set-de
 
 ## `[kernel]`
 
-Guest kernel used when launching container VMs. Defaults change per release as kernels are bumped — check the [source](../Sources/ContainerPersistence/ContainerSystemConfig.swift) for current values. The defaults below are Apple silicon's; on Intel they are kata's amd64 package and its bzImage: `binaryPath` `opt/kata/share/kata-containers/vmlinuz-6.18.56-208-debug`, `url` `…/4.3.1/kata-static-4.3.1-amd64.tar.zst`, `digest` `sha256:1463a2b86845f4d3d8e87f2f764ec59856fc0fee3520967a79ade32762be2e97`.
+Guest kernel used when launching container VMs. The defaults are Containerization's kernel, published with a soylent-io/containerization `-multiarch` release, which may differ from the one this build depends on (see [README.x86_64.md](../README.x86_64.md#other-changes-from-upstream)); check the [source](../Sources/ContainerPersistence/ContainerSystemConfig.swift) for current values. The table shows Apple silicon's; on Intel the image is `vmlinuz-…` in the `x86_64` archive, with its own digest.
 
 | Key          | Type      | Default                                                                                                | Description                                                                  |
 |--------------|-----------|--------------------------------------------------------------------------------------------------------|------------------------------------------------------------------------------|
-| `binaryPath` | `String`  | `"opt/kata/share/kata-containers/vmlinux-6.18.56-208-debug"`                                           | Path **inside** the downloaded kernel archive that points to the kernel binary. |
-| `url`        | `URL`     | `"https://github.com/kata-containers/kata-containers/releases/download/4.3.1/kata-static-4.3.1-arm64.tar.zst"` | Archive to download when no kernel is installed. Encoded and decoded as a plain string in TOML. |
-| `digest`     | `String`  | `"sha256:2c5bf7cde334ad5307d482f45cceda496f91c9b6b96f5278c47f4f4eac1bbae6"`                             | Expected digest for the archive, for example `sha256:<hex>`. Required when configuring a custom `url`. |
+| `binaryPath` | `String`  | `"vmlinux-6.18.67-cz-0.60.0-multiarch.2"` | Path **inside** the downloaded kernel archive that points to the kernel binary. |
+| `url`        | `URL`     | `"https://github.com/soylent-io/containerization/releases/download/0.60.0-multiarch.2/kernel-6.18.67-cz-0.60.0-multiarch.2-arm64.tar.zst"` | Archive to download when no kernel is installed. Encoded and decoded as a plain string in TOML. |
+| `digest`     | `String`  | `"sha256:06367b96a48a3361ed100c51676baa34a926f0cf352f9cc7c5faa41e63a767ad"` | Expected digest for the archive, for example `sha256:<hex>`. Required when configuring a custom `url`. |
 
 ## `[network]`
 

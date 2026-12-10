@@ -31,31 +31,6 @@ import Testing
 @Suite(.serialized)
 struct TestCLIKernelSetSerial {
     private let fixture = KernelFixture()
-    private let defaultBinaryPath = ContainerSystemConfig().kernel.binaryPath
-
-    /// Kernel release string parsed from the binary filename.
-    ///
-    /// Kata names artifacts `vmlinux-{release}-{build}[-{variant}]` (e.g.
-    /// `vmlinux-6.18.35-197-debug`) while `uname -r` in the guest reports only the
-    /// release (`6.18.35`). We drop the first all-digit component after the release
-    /// and everything past it, preserving non-numeric components like `-rc1` or `-rt`
-    /// that ARE part of the upstream release string. A name with no build number is
-    /// returned unchanged.
-    private var expectedKernelRelease: String {
-        let filename = URL(fileURLWithPath: defaultBinaryPath).lastPathComponent
-        // `vmlinux-` (arm64) or `vmlinuz-` (x86_64 bzImage).
-        let prefix = ["vmlinux-", "vmlinuz-"].first { filename.hasPrefix($0) }
-        let raw = prefix.map { String(filename.dropFirst($0.count)) } ?? filename
-        let components = raw.split(separator: "-", omittingEmptySubsequences: false)
-        guard
-            let buildIndex = components.dropFirst().firstIndex(where: {
-                !$0.isEmpty && $0.allSatisfy(\.isNumber)
-            })
-        else {
-            return raw
-        }
-        return components[..<buildIndex].joined(separator: "-")
-    }
 
     // MARK: - Tests
 
@@ -87,16 +62,16 @@ struct TestCLIKernelSetSerial {
         try await ContainerFixture.with { f in
             let capturedBinary = try prepareFixture(f)
             let tarPath = URL(filePath: f.testDir.string).appending(path: "kernel.tar")
-            let digest = try fixture.writeTar(binary: capturedBinary, binaryArchivePath: defaultBinaryPath, to: tarPath)
+            let digest = try fixture.writeTar(binary: capturedBinary, binaryArchivePath: capturedBinary.lastPathComponent, to: tarPath)
 
             try f.run([
                 "system", "kernel", "set",
                 "--force",
                 "--tar", tarPath.path,
-                "--binary", symlinkBinaryPath,
+                "--binary", capturedBinary.lastPathComponent,
                 "--digest", digest,
             ]).check()
-            try await validateGuestKernel(f)
+            try await validateGuestKernel(f, release: KernelFixture.release(ofKernelAt: capturedBinary))
         }
     }
 
@@ -104,7 +79,7 @@ struct TestCLIKernelSetSerial {
         try await ContainerFixture.with { f in
             let capturedBinary = try prepareFixture(f)
             let tarPath = URL(filePath: f.testDir.string).appending(path: "kernel.tar")
-            let digest = try fixture.writeTar(binary: capturedBinary, binaryArchivePath: defaultBinaryPath, to: tarPath)
+            let digest = try fixture.writeTar(binary: capturedBinary, binaryArchivePath: nestedArchivePath(capturedBinary), to: tarPath)
 
             let server = try LoopbackFileServer(serving: try Data(contentsOf: tarPath))
             defer { server.shutdown() }
@@ -113,10 +88,10 @@ struct TestCLIKernelSetSerial {
                 "system", "kernel", "set",
                 "--force",
                 "--tar", server.url.absoluteString,
-                "--binary", symlinkBinaryPath,
+                "--binary", symlinkBinaryPath(nestedArchivePath(capturedBinary)),
                 "--digest", digest,
             ]).check()
-            try await validateGuestKernel(f)
+            try await validateGuestKernel(f, release: KernelFixture.release(ofKernelAt: capturedBinary))
         }
     }
 
@@ -124,17 +99,22 @@ struct TestCLIKernelSetSerial {
         try await ContainerFixture.with { f in
             let capturedBinary = try prepareFixture(f)
             try f.run(["system", "kernel", "set", "--force", "--binary", capturedBinary.path]).check()
-            try await validateGuestKernel(f)
+            try await validateGuestKernel(f, release: KernelFixture.release(ofKernelAt: capturedBinary))
         }
     }
 
     // MARK: - Private helpers
 
-    /// The archive path `fromLocalTar`/`fromRemoteTarSymlink` request — a symlink
-    /// alongside the real binary, deliberately exercising `KernelService.extractFile`'s
-    /// symlink-following branch.
-    private var symlinkBinaryPath: String {
-        URL(filePath: defaultBinaryPath)
+    /// A path in a subdirectory, as in Kata's archives.
+    private func nestedArchivePath(_ binary: URL) -> String {
+        "opt/kata/share/kata-containers/\(binary.lastPathComponent)"
+    }
+
+    /// The archive path `fromRemoteTarSymlink` requests — the symlink `writeTar` puts next to
+    /// the binary at `archivePath`, exercising `KernelService.extractFile`'s symlink-following
+    /// branch. `fromLocalTar` requests the binary itself, as the default archives have it.
+    private func symlinkBinaryPath(_ archivePath: String) -> String {
+        URL(filePath: archivePath)
             .deletingLastPathComponent()
             .appending(path: "vmlinux.container")
             .relativePath
@@ -145,7 +125,8 @@ struct TestCLIKernelSetSerial {
     /// command overwrites whatever is currently installed, so there's no need
     /// to clear it out first.
     private func prepareFixture(_ f: ContainerFixture) throws -> URL {
-        let capturedBinary = URL(filePath: f.testDir.string).appending(path: "captured-kernel")
+        // Named like the installed kernel, so restoring it keeps that name.
+        let capturedBinary = URL(filePath: f.testDir.string).appending(path: fixture.installedBinaryName)
         try fixture.captureInstalledBinary(to: capturedBinary)
         f.addCleanup { Self.restoreCapturedKernel(f, from: capturedBinary) }
         return capturedBinary
@@ -167,18 +148,15 @@ struct TestCLIKernelSetSerial {
         }
     }
 
-    /// Boots a container and verifies that the guest is running the kernel just set
-    /// on the host — that is, `uname -r` matches the release parsed from the kernel
-    /// binary filename (see ``expectedKernelRelease``).
-    private func validateGuestKernel(_ f: ContainerFixture) async throws {
+    /// Boots a container and verifies that the guest runs the kernel just set on the host:
+    /// `uname -r` matches `release`, read from that kernel's image.
+    private func validateGuestKernel(_ f: ContainerFixture, release expected: String) async throws {
         let image = WarmupImage.alpine320.rawValue
         if try !f.isImagePresent(image) { try f.doPull(image) }
         try await f.withContainer(image: image) { name in
             let release = try f.doExec(name, cmd: ["uname", "-r"])
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            #expect(
-                release == expectedKernelRelease,
-                "expected guest kernel \(expectedKernelRelease), got \(release)")
+            #expect(release == expected, "expected guest kernel \(expected), got \(release)")
         }
     }
 }
