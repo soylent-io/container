@@ -15,7 +15,7 @@ The tool consumes and produces [OCI-compatible container images](https://github.
 
 ### Requirements
 
-You need a Mac with Apple silicon to run `container`. To build it, see the [BUILDING](./BUILDING.md) document.
+You need a Mac with Apple silicon to run `container`. This fork also runs on Intel Macs: see [README.x86_64.md](./README.x86_64.md). To build it, see the [BUILDING](./BUILDING.md) document.
 
 `container` is designed to run on macOS 26 or later, since it takes advantage of new features and enhancements to virtualization and networking in this release. We do not support older versions of macOS and the `container` maintainers typically will not address issues that cannot be reproduced on macOS 26 or later.
 
