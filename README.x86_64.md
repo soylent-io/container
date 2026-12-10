@@ -55,6 +55,12 @@ These apply on Apple silicon too.
   until you delete it. If your `[kernel]` config, merged across its files, sets `binaryPath` or
   `url`, it must set all three keys (`binaryPath`, `url`, `digest`): the defaults name the new
   archive.
+- **vmnet bridges stay pinned** (apple/container#2357 by thomasjm, with fixes). Each network
+  holds one vmnet interface for its lifetime, so vmnet doesn't destroy its bridge and reuse it
+  for another network (apple/container#2051). A recycled bridge can wedge macOS Internet
+  Sharing, after which every `container` command hangs until it is restarted
+  (apple/container#2275). Idle networks keep their bridge, routes and NAT rules up. The network
+  helper stops the interface on every exit, within a few seconds.
 
 ## Build
 
