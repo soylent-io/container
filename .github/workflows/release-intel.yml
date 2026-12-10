@@ -1,0 +1,163 @@
+name: Release (Intel)
+
+# Builds the x86_64 installer package on GitHub's Intel macOS runner and, for
+# a tag, publishes it as a draft prerelease. A push to intel-host (the default
+# branch) builds unsigned, which fills the caches that tag runs can restore.
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # A newer push replaces an older run; tag runs publish and are never cut short.
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches:
+      - intel-host
+    tags:
+      - "[0-9]+.[0-9]+.[0-9]+-multiarch.*"
+  workflow_dispatch:
+
+env:
+  VERSION: ${{ github.ref_type == 'tag' && github.ref_name || format('0.0.0-dev.{0}', github.run_number) }}
+
+jobs:
+  clusterShim:
+    name: Build cluster-shim (x86_64)
+    timeout-minutes: 30
+    runs-on: ubuntu-24.04
+    container: swift:6.3.0-noble
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Install system dependencies
+        run: apt-get update && apt-get install -y git-restore-mtime make
+
+      # Unchanged sources keep their last-commit mtime, so the cached build
+      # sees them as up to date (a checkout stamps every file with "now").
+      - name: Restore file mtimes
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE" && git restore-mtime
+
+      # Restored, not reinstalled: a fresh install gives the SDK new mtimes,
+      # which makes SwiftPM rebuild everything in the cached build.
+      - name: Cache Static Linux SDK
+        id: sdk
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .swift-sdks
+          key: swift-sdk-x86_64-${{ hashFiles('cluster-shim/Makefile') }}
+
+      - name: Install Static Linux SDK
+        if: steps.sdk.outputs.cache-hit != 'true'
+        run: make -C cluster-shim linux-sdk SWIFT_SDKS_PATH=$GITHUB_WORKSPACE/.swift-sdks
+
+      - name: Cache cluster-shim build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: cluster-shim/.build
+          key: cluster-shim-x86_64-${{ hashFiles('cluster-shim/Makefile', 'cluster-shim/Package.resolved') }}-${{ hashFiles('cluster-shim/Package.swift', 'cluster-shim/Sources/**') }}
+          restore-keys: cluster-shim-x86_64-${{ hashFiles('cluster-shim/Makefile', 'cluster-shim/Package.resolved') }}-
+
+      - name: Build cluster-shim (static musl, x86_64)
+        run: make -C cluster-shim build-native ARCH=x86_64 SWIFT_SDKS_PATH=$GITHUB_WORKSPACE/.swift-sdks
+
+      - name: Upload cluster-shim
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cluster-shim
+          path: cluster-shim/bin/cluster-shim
+          if-no-files-found: error
+
+  package:
+    name: Build installer package (x86_64)
+    needs: clusterShim
+    timeout-minutes: 120
+    runs-on: macos-15-intel
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Set up the build
+        uses: ./.github/actions/setup-macos-build
+
+      - name: Cache build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .build
+          key: container-release-${{ env.IMAGE_VERSION }}-${{ env.SWIFT_VERSION }}-${{ hashFiles('Package.resolved') }}-${{ hashFiles('Package.swift', 'Sources/**', 'Plugins/**') }}
+          restore-keys: container-release-${{ env.IMAGE_VERSION }}-${{ env.SWIFT_VERSION }}-${{ hashFiles('Package.resolved') }}-
+
+      - name: Download cluster-shim
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cluster-shim
+          path: .local/cluster-shim
+
+      # Signed and notarized for tags and manual runs when the signing secrets
+      # exist (scripts/push-signing-secrets.sh); a tag without them fails. A
+      # push to intel-host builds unsigned, which fills the build cache.
+      - name: Build package
+        env:
+          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_INSTALLER_P12: ${{ secrets.APPLE_INSTALLER_P12 }}
+          APPLE_INSTALLER_PASSWORD: ${{ secrets.APPLE_INSTALLER_PASSWORD }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          APPLE_API_KEY_ID: ${{ vars.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ vars.APPLE_API_ISSUER }}
+          SIGN: ${{ github.event_name != 'push' || github.ref_type == 'tag' }}
+        run: |
+          rm -rf outputs && mkdir -p outputs
+          args=(SWIFT="$SWIFT" CLUSTER_SHIM_BINARY=.local/cluster-shim/cluster-shim RELEASE_VERSION="$VERSION")
+          if [ "$SIGN" = true ] && [ -z "$APPLE_CERTIFICATE_P12" ] && [ "$GITHUB_REF_TYPE" = tag ]; then
+            echo "error: signing secrets are missing; a tag must publish a signed package" >&2
+            exit 1
+          fi
+          if [ "$SIGN" = true ] && [ -n "$APPLE_CERTIFICATE_P12" ]; then
+            scripts/sign-release.sh "${args[@]}"
+            mv bin/release/container-installer-signed.pkg "outputs/container-$VERSION-x86_64-installer-signed.pkg"
+          else
+            make release "${args[@]}"
+            mv bin/release/container-installer-unsigned.pkg "outputs/container-$VERSION-x86_64-installer-unsigned.pkg"
+          fi
+
+      - name: Upload package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: container-package
+          path: outputs/*.pkg
+          if-no-files-found: error
+
+  release:
+    name: Publish draft release
+    if: github.ref_type == 'tag'
+    needs: package
+    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: container-package
+          path: outputs
+
+      - name: Create release
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3
+        with:
+          token: ${{ github.token }}
+          name: ${{ github.ref_name }}
+          draft: true
+          prerelease: true
+          make_latest: false
+          fail_on_unmatched_files: true
+          files: outputs/*.pkg
