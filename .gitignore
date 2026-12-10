@@ -39,3 +39,6 @@ _serve/
 
 # Application data for the services that build cluster-shim. It persists between builds.
 .shim-data/
+
+# Signing settings (see dot.env).
+/.env
