@@ -1,8 +1,7 @@
 name: Release (Intel)
 
 # Builds the x86_64 installer package on GitHub's Intel macOS runner and, for
-# a tag, publishes it as a draft prerelease. A push to intel-host (the default
-# branch) builds unsigned, which fills the caches that tag runs can restore.
+# a tag, publishes it as a draft prerelease. Runs on tags and by hand only.
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -14,8 +13,6 @@ permissions:
 
 on:
   push:
-    branches:
-      - intel-host
     tags:
       - "[0-9]+.[0-9]+.[0-9]+-multiarch.*"
   workflow_dispatch:
@@ -101,8 +98,7 @@ jobs:
           path: .local/cluster-shim
 
       # Signed and notarized for tags and manual runs when the signing secrets
-      # exist (scripts/push-signing-secrets.sh); a tag without them fails. A
-      # push to intel-host builds unsigned, which fills the build cache.
+      # exist (scripts/push-signing-secrets.sh); a tag without them fails.
       - name: Build package
         env:
           APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}

@@ -72,5 +72,5 @@ As upstream ([BUILDING.md](./BUILDING.md)), natively on the Intel Mac, with thes
 Tags `<upstream version>-multiarch.N` (e.g. `1.7.1-multiarch.1`) run
 `.github/workflows/release-intel.yml`: `cluster-shim` on GitHub-hosted Ubuntu, the package on
 GitHub's `macos-15-intel` (Swift 6.3.3 from swift.org with Xcode's SDK), signed and notarized
-when the signing secrets are set, and a draft prerelease with the package. A push to
-`intel-host` builds unsigned, which fills the caches that tag runs restore.
+when the signing secrets are set, and a draft prerelease with the package. CI runs on pull
+requests to `intel-host` and by hand, not on every push.
