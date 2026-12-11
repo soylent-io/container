@@ -11,9 +11,6 @@ permissions:
   contents: read
 
 on:
-  push:
-    branches:
-      - intel-host
   pull_request:
     branches:
       - intel-host
