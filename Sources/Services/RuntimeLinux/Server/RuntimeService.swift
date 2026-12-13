@@ -199,6 +199,8 @@ public actor RuntimeService {
                         hostname: attachmentConfig.options.hostname,
                         macAddress: attachmentConfig.options.macAddress,
                         aliases: attachmentConfig.options.aliases,
+                        ipv4Address: attachmentConfig.options.ipv4Address,
+                        ipv6Address: attachmentConfig.options.ipv6Address,
                         on: session
                     )
                     if let mtu = attachmentConfig.options.mtu {

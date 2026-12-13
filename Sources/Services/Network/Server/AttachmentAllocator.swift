@@ -48,21 +48,26 @@ actor AttachmentAllocator {
     // The aliases registered for each canonical hostname, so that they can be removed with it.
     private var aliasesByHostname: [String: [DNSMatchRule]] = [:]
 
-    init(lower: UInt32, size: Int) throws {
+    /// - Parameter reserved: Indices never handed out, such as the gateway; ones outside the range are ignored.
+    init(lower: UInt32, size: Int, reserved: [UInt32] = []) throws {
         allocator = try UInt32.rotatingAllocator(
             lower: lower,
             size: UInt32(size)
         )
+        for index in reserved where index >= lower && index - lower < UInt32(size) {
+            try allocator.reserve(index)
+        }
     }
 
     /// Allocate a network address for a host, and register aliases that resolve to it.
     ///
     /// The allocation fails without changing any state if an alias is already in use by another host
-    /// on this network, either as a hostname or as an alias.
+    /// on this network, either as a hostname or as an alias. With `index`, that exact index is reserved.
     ///
-    /// - Throws: `ContainerizationError` with code `.exists` if a name is already in use.
+    /// - Throws: `ContainerizationError` with code `.exists` if a name or the requested index is already
+    ///   in use, and `.invalidArgument` if the requested index is outside the allocator's range.
     @discardableResult
-    func allocate(hostname: String, aliases: [DNSMatchRule] = []) async throws -> UInt32 {
+    func allocate(hostname: String, aliases: [DNSMatchRule] = [], index requested: UInt32? = nil) async throws -> UInt32 {
         let hostname = AttachmentOptions.canonicalHostname(hostname)
 
         if hostnames[hostname] == nil, let owner = exactAliases[hostname], owner != hostname {
@@ -97,11 +102,23 @@ actor AttachmentAllocator {
         // Client is responsible for ensuring two containers don't use same hostname, so provide existing IP if hostname exists
         let index: UInt32
         if let existing = hostnames[hostname] {
+            if let requested, requested != existing {
+                throw ContainerizationError(.exists, message: "hostname \(hostname) already has another address")
+            }
             index = existing
+        } else if let requested {
+            do {
+                try allocator.reserve(requested)
+            } catch AllocatorError.alreadyAllocated {
+                throw ContainerizationError(.exists, message: "the requested address is already in use")
+            } catch {
+                throw ContainerizationError(.invalidArgument, message: "the requested address is outside the allocatable range")
+            }
+            index = requested
         } else {
             index = try allocator.allocate()
-            hostnames[hostname] = index
         }
+        hostnames[hostname] = index
 
         for rule in newAliases {
             switch rule {

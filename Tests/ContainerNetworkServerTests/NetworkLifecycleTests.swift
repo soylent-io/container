@@ -32,16 +32,17 @@ struct NetworkLifecycleTests {
     final class FakeNetwork: Network {
         let failStart: Bool
         let watchedSignal: Int32?
+        let status: NetworkStatus?
         let calls = Mutex<[String]>([])
 
-        init(failStart: Bool = false, watchedSignal: Int32? = nil) {
+        init(failStart: Bool = false, watchedSignal: Int32? = nil, status: NetworkStatus? = nil) {
             self.failStart = failStart
             self.watchedSignal = watchedSignal
+            self.status = status
         }
 
         var id: String { "fake" }
         var variant: String? { nil }
-        var status: NetworkStatus? { nil }
         func withAdditionalData(_ handler: (XPCMessage?) throws -> Void) throws { try handler(nil) }
 
         func start() async throws {
