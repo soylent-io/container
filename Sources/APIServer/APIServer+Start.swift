@@ -302,6 +302,8 @@ extension APIServer {
             routes[XPCRoute.containerResize] = XPCServer.route(harness.resize)
             routes[XPCRoute.containerWait] = XPCServer.route(harness.wait)
             routes[XPCRoute.containerKill] = XPCServer.route(harness.kill)
+            routes[XPCRoute.containerPause] = XPCServer.route(harness.pause)
+            routes[XPCRoute.containerResume] = XPCServer.route(harness.resume)
             routes[XPCRoute.containerStats] = XPCServer.route(harness.stats)
             routes[XPCRoute.containerDiskUsage] = XPCServer.route(harness.diskUsage)
             routes[XPCRoute.containerCopyIn] = XPCServer.route(harness.copyIn)

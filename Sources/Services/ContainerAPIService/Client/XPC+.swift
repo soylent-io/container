@@ -157,6 +157,8 @@ public enum XPCRoute: String {
     case containerDial
     case containerResize
     case containerKill
+    case containerPause
+    case containerResume
     case containerState
     case containerLogs
     case containerEvent

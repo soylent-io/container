@@ -105,12 +105,9 @@ extension Application {
                 }
             }
 
-            let filters = ContainerListFilters(
-                status: self.all ? nil : .running,
-                labels: serverLabels
-            ).withoutPlugins([ResourcePluginValues.machine, ResourcePluginValues.cluster])
+            let filters = ContainerListFilters(labels: serverLabels).withoutPlugins([ResourcePluginValues.machine, ResourcePluginValues.cluster])
             let containers = try await client.list(filters: filters)
-            let matchingContainers = containers.filter { Self.matches(container: $0, filters: parsedFilters) }
+            let matchingContainers = containers.filter { (self.all || $0.status.isActive) && Self.matches(container: $0, filters: parsedFilters) }
             let items = matchingContainers.map { ManagedContainer($0) }
             try Output.render(payload: items, display: items, format: format, quiet: quiet)
         }
