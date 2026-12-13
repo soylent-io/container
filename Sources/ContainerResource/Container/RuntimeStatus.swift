@@ -26,4 +26,11 @@ public enum RuntimeStatus: String, CaseIterable, Sendable, Codable {
     case running
     /// The object is currently stopping.
     case stopping
+    /// The object is currently paused.
+    case paused
+
+    /// Whether the object is running or paused, so its VM is alive.
+    public var isActive: Bool {
+        self == .running || self == .paused
+    }
 }

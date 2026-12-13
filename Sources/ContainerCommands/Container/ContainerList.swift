@@ -45,8 +45,8 @@ extension Application {
         public func run() async throws {
             let client = ContainerClient()
 
-            let filters = ContainerListFilters(status: self.all ? nil : .running).withoutPlugins([ResourcePluginValues.machine, ResourcePluginValues.cluster])
-            let containers = try await client.list(filters: filters)
+            let filters = ContainerListFilters().withoutPlugins([ResourcePluginValues.machine, ResourcePluginValues.cluster])
+            let containers = try await client.list(filters: filters).filter { self.all || $0.status.isActive }
             let items = containers.map { ManagedContainer($0) }
             try Output.render(payload: items, display: items, format: format, quiet: quiet)
         }

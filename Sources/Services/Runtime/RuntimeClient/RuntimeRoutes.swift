@@ -33,6 +33,10 @@ public enum RuntimeRoutes: String {
     case state = "com.apple.container.runtime/state"
     /// Get resource usage statistics for the sandbox.
     case statistics = "com.apple.container.runtime/statistics"
+    /// Pause the sandbox.
+    case pause = "com.apple.container.runtime/pause"
+    /// Resume the paused sandbox.
+    case resume = "com.apple.container.runtime/resume"
     /// Open a vsock connection to a port inside the sandbox.
     case dial = "com.apple.container.runtime/dial"
 

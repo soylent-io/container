@@ -243,7 +243,7 @@ public actor ContainersService {
                 let containerSize = FileManager.default.allocatedSize(of: bundlePath)
                 totalSize += containerSize
 
-                if state.snapshot.status == .running {
+                if state.snapshot.status.isActive {
                     activeCount += 1
                 } else {
                     // Stopped containers are reclaimable
@@ -506,6 +506,9 @@ public actor ContainersService {
             if state.snapshot.status == .running && isInit {
                 return
             }
+            if state.snapshot.status == .paused {
+                throw ContainerizationError(.invalidState, message: "container \(id) is paused, unpause it instead")
+            }
 
             let client = try state.getClient()
             try await client.startProcess(processID)
@@ -543,6 +546,34 @@ public actor ContainersService {
         }
     }
 
+    /// Pause a running container.
+    public func pause(id: String) async throws {
+        try await transition(id, from: .running, to: .paused) { try await $0.pause() }
+    }
+
+    /// Resume a paused container.
+    public func resume(id: String) async throws {
+        try await transition(id, from: .paused, to: .running) { try await $0.resume() }
+    }
+
+    /// Moves a container's status from `from` to `to`, running `operation` on its runtime first.
+    private func transition(
+        _ id: String,
+        from: RuntimeStatus,
+        to: RuntimeStatus,
+        _ operation: (@Sendable (RuntimeClient) async throws -> Void)? = nil
+    ) async throws {
+        try await self.lock.withLock(logMetadata: ["acquirer": "\(#function)", "id": "\(id)"]) { context in
+            var state = try await self.getContainerState(id: id, context: context)
+            guard state.snapshot.status == from else {
+                throw ContainerizationError(.invalidState, message: "container \(id) is \(state.snapshot.status), not \(from)")
+            }
+            try await operation?(state.getClient())
+            state.snapshot.status = to
+            await self.setContainerState(id, state, context: context)
+        }
+    }
+
     /// Send a signal to the container.
     public func kill(id: String, processID: String, signal: String) async throws {
         log.debug(
@@ -574,6 +605,9 @@ public actor ContainersService {
         // that `stop` performs.
         if processID == id, (try? Signal(signal)) == .kill {
             try await handleContainerExit(id: id)
+        } else if state.snapshot.status == .paused {
+            // The runtime resumed the container to deliver the signal.
+            try? await transition(id, from: .paused, to: .running)
         }
     }
 
@@ -853,7 +887,7 @@ public actor ContainersService {
 
         let state = try self._getContainerState(id: id)
         switch state.snapshot.status {
-        case .running:
+        case .running, .paused:
             if !force {
                 throw ContainerizationError(
                     .invalidState,
