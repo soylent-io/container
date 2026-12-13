@@ -128,16 +128,18 @@ RELEASE_JSON=$(curl -fsSL "$RELEASE_URL") || {
     error $([[ "$LATEST" == true ]] && echo "Failed fetching latest release" || echo "Release '$VERSION' not found")
 }
 
-# Possible package names: this architecture's, else the arch-less (arm64) name.
+# Possible package names. The arch-less names are arm64 packages, so other hosts use only their own.
 if [[ "$ARCH" == arm64 ]]; then
     SIGNED_PRIMARY_PKG="container-installer-signed.pkg"
     UNSIGNED_PRIMARY_PKG="container-installer-unsigned.pkg"
+    SIGNED_FALLBACK_PKG="container-$RELEASE_VERSION-installer-signed.pkg"
+    UNSIGNED_FALLBACK_PKG="container-$RELEASE_VERSION-installer-unsigned.pkg"
 else
     SIGNED_PRIMARY_PKG="container-$RELEASE_VERSION-$ARCH-installer-signed.pkg"
     UNSIGNED_PRIMARY_PKG="container-$RELEASE_VERSION-$ARCH-installer-unsigned.pkg"
+    SIGNED_FALLBACK_PKG="$SIGNED_PRIMARY_PKG"
+    UNSIGNED_FALLBACK_PKG="$UNSIGNED_PRIMARY_PKG"
 fi
-SIGNED_FALLBACK_PKG="container-$RELEASE_VERSION-installer-signed.pkg"
-UNSIGNED_FALLBACK_PKG="container-$RELEASE_VERSION-installer-unsigned.pkg"
 
 # Find the signed package
 PKG_URL=$(echo "$RELEASE_JSON" | jq -r \
@@ -159,7 +161,7 @@ if [[ -z "$PKG_URL" ]]; then
         exit 0
     fi
 fi
-[[ -n "$PKG_URL" ]] || error "No suitable package found"
+[[ -n "$PKG_URL" ]] || error "No $ARCH package found in release $RELEASE_VERSION"
 
 PKG_FILE="$TMP_DIR/$(basename "$PKG_URL")"
 
