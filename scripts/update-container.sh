@@ -128,34 +128,36 @@ RELEASE_JSON=$(curl -fsSL "$RELEASE_URL") || {
     error $([[ "$LATEST" == true ]] && echo "Failed fetching latest release" || echo "Release '$VERSION' not found")
 }
 
-# Possible package names. The arch-less names are arm64 packages, so other hosts use only their own.
+# Package names in order of preference: this architecture's, then, on arm64,
+# the arch-less names of upstream-style releases (those are arm64 packages).
+SIGNED_PKGS=("container-$RELEASE_VERSION-$ARCH-installer-signed.pkg")
+UNSIGNED_PKGS=("container-$RELEASE_VERSION-$ARCH-installer-unsigned.pkg")
 if [[ "$ARCH" == arm64 ]]; then
-    SIGNED_PRIMARY_PKG="container-installer-signed.pkg"
-    UNSIGNED_PRIMARY_PKG="container-installer-unsigned.pkg"
-    SIGNED_FALLBACK_PKG="container-$RELEASE_VERSION-installer-signed.pkg"
-    UNSIGNED_FALLBACK_PKG="container-$RELEASE_VERSION-installer-unsigned.pkg"
-else
-    SIGNED_PRIMARY_PKG="container-$RELEASE_VERSION-$ARCH-installer-signed.pkg"
-    UNSIGNED_PRIMARY_PKG="container-$RELEASE_VERSION-$ARCH-installer-unsigned.pkg"
-    SIGNED_FALLBACK_PKG="$SIGNED_PRIMARY_PKG"
-    UNSIGNED_FALLBACK_PKG="$UNSIGNED_PRIMARY_PKG"
+    SIGNED_PKGS+=("container-installer-signed.pkg" "container-$RELEASE_VERSION-installer-signed.pkg")
+    UNSIGNED_PKGS+=("container-installer-unsigned.pkg" "container-$RELEASE_VERSION-installer-unsigned.pkg")
 fi
 
-# Find the signed package
-PKG_URL=$(echo "$RELEASE_JSON" | jq -r \
-    --arg primary "$SIGNED_PRIMARY_PKG" \
-    --arg fallback "$SIGNED_FALLBACK_PKG" \
-    '.assets[] | select(.name == $primary or .name == $fallback) | .browser_download_url' | head -n1)
+# The download URL of the first of the given asset names that the release has.
+find_pkg_url() {
+    local name url
+    for name in "$@"; do
+        url=$(echo "$RELEASE_JSON" | jq -r --arg name "$name" \
+            '.assets[] | select(.name == $name) | .browser_download_url' | head -n1)
+        if [[ -n "$url" ]]; then
+            echo "$url"
+            return
+        fi
+    done
+}
+
+PKG_URL=$(find_pkg_url "${SIGNED_PKGS[@]}")
 
 # If no signed package found, prompt and try unsigned
 if [[ -z "$PKG_URL" ]]; then
     read -r -p "No signed package found. Upgrade using the unsigned package instead? (Y/n): " confirm
     if [[ "$confirm" =~ ^[yY]([eE][sS])?$ ]]; then
         echo "NOTE: re-run this script to upgrade to the signed package, when it becomes available"
-        PKG_URL=$(echo "$RELEASE_JSON" | jq -r \
-            --arg u1 "$UNSIGNED_PRIMARY_PKG" \
-            --arg u2 "$UNSIGNED_FALLBACK_PKG" \
-            '.assets[] | select(.name == $u1 or .name == $u2) | .browser_download_url' | head -n1)
+        PKG_URL=$(find_pkg_url "${UNSIGNED_PKGS[@]}")
     else
         echo "Exiting without updating"
         exit 0
