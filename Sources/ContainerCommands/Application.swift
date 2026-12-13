@@ -63,10 +63,12 @@ public struct Application: AsyncLoggableCommand {
                     ContainerKill.self,
                     ContainerList.self,
                     ContainerLogs.self,
+                    ContainerPause.self,
                     ContainerRun.self,
                     ContainerStart.self,
                     ContainerStats.self,
                     ContainerStop.self,
+                    ContainerUnpause.self,
                     ContainerPrune.self,
                 ]
             ),

@@ -60,7 +60,7 @@ struct BuilderStatus: AsyncParsableCommand {
             let client = ContainerClient()
             let container = try await client.get(id: "buildkit")
 
-            if format == .table && quiet && container.status != .running {
+            if format == .table && quiet && !container.status.isActive {
                 return
             }
 

@@ -505,14 +505,14 @@ public actor RuntimeService {
             status = .stopped
         case .stopping:
             status = .stopping
-        case .running:
+        case .running, .paused:
             let ctr = try getContainer()
 
-            status = .running
+            status = state == .paused ? .paused : .running
             networks = ctr.attachments
             cs = ContainerSnapshot(
                 configuration: ctr.config,
-                status: RuntimeStatus.running,
+                status: status,
                 networks: networks
             )
         }
@@ -548,7 +548,9 @@ public actor RuntimeService {
 
         return try await self.lock.withLock { _ in
             switch await self.state {
-            case .running, .booted:
+            case .running, .paused, .booted:
+                // Resume so the workload gets the stop signal.
+                try await self.resumeIfPaused()
                 await self.setState(.stopping)
 
                 let ctr = try await self.getContainer()
@@ -574,6 +576,58 @@ public actor RuntimeService {
         }
     }
 
+    /// Pause the virtual machine.
+    ///
+    /// - Parameters:
+    ///   - message: An XPC message with no parameters.
+    ///
+    /// - Returns: An XPC message with no parameters.
+    @Sendable
+    public func pause(_ message: XPCMessage) async throws -> XPCMessage {
+        try await transition(from: .running, to: .paused) { try await $0.pause() }
+        return message.reply()
+    }
+
+    /// Resume the paused virtual machine.
+    ///
+    /// - Parameters:
+    ///   - message: An XPC message with no parameters.
+    ///
+    /// - Returns: An XPC message with no parameters.
+    @Sendable
+    public func resume(_ message: XPCMessage) async throws -> XPCMessage {
+        try await transition(from: .paused, to: .running) { try await $0.resume() }
+        return message.reply()
+    }
+
+    private func transition(
+        from: State,
+        to: State,
+        function: String = #function,
+        _ operation: @escaping @Sendable (LinuxContainer) async throws -> Void
+    ) async throws {
+        self.log.debug("enter", metadata: ["func": "\(function)"])
+        defer { self.log.debug("exit", metadata: ["func": "\(function)"]) }
+
+        try await self.lock.withLock { [self] _ in
+            let state = await self.state
+            guard state == from else {
+                throw ContainerizationError(.invalidState, message: "container is \(state), not \(from)")
+            }
+            try await operation(getContainer().container)
+            await self.setState(to)
+        }
+    }
+
+    /// Resumes a paused container so it can take signals. The caller holds `lock`.
+    private func resumeIfPaused() async throws {
+        guard state == .paused else {
+            return
+        }
+        try await getContainer().container.resume()
+        setState(.running)
+    }
+
     /// Signal a process running in the virtual machine.
     ///
     /// - Parameters:
@@ -592,7 +646,7 @@ public actor RuntimeService {
 
         try await self.lock.withLock { [self] _ in
             switch await self.state {
-            case .running:
+            case .running, .paused:
                 let ctr = try await getContainer()
                 if id != ctr.container.id {
                     guard let processInfo = await self.processes[id] else {
@@ -602,10 +656,13 @@ public actor RuntimeService {
                     guard let proc = processInfo.process else {
                         throw ContainerizationError(.invalidState, message: "process \(id) not started")
                     }
+                    // A paused guest cannot take signals.
+                    try await resumeIfPaused()
                     try await proc.kill(signal)
                     return
                 }
 
+                try await resumeIfPaused()
                 try await ctr.container.kill(signal)
             default:
                 throw ContainerizationError(
@@ -1798,7 +1855,9 @@ extension RuntimeService {
         case booted
         /// startProcess on the init process will transition .booted to .running.
         case running
-        /// At the beginning of stop() .running will be transitioned to .stopping.
+        /// pause() moves .running to .paused; resume(), kill() and stop() move it back.
+        case paused
+        /// At the beginning of stop() .running or .paused will be transitioned to .stopping.
         case stopping
         /// Once a stop is successful, .stopping will transition to .stopped.
         case stopped

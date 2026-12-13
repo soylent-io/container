@@ -312,6 +312,34 @@ container kill [--all] [--signal <signal>] [--debug] [<container-ids> ...]
 *   `-a, --all`: Kill or signal all running containers
 *   `-s, --signal <signal>`: Signal to send to the container(s) (default: KILL)
 
+### `container pause`
+
+Pauses running containers by suspending their VMs. Sending a signal to a paused container, or stopping it, resumes it first.
+
+**Usage**
+
+```bash
+container pause [--debug] <container-ids> ...
+```
+
+**Arguments**
+
+*   `<container-ids>`: Container IDs
+
+### `container unpause`
+
+Resumes paused containers.
+
+**Usage**
+
+```bash
+container unpause [--debug] <container-ids> ...
+```
+
+**Arguments**
+
+*   `<container-ids>`: Container IDs
+
 ### `container delete (rm)`
 
 Deletes one or more containers. If the container is running, you may force deletion with `--force`. Without a container ID, nothing happens unless `--all` is supplied.

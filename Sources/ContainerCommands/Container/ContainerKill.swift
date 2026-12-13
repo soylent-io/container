@@ -57,8 +57,8 @@ extension Application {
             var errors: [any Error] = []
             let containers: [String]
             if self.all {
-                let filters = ContainerListFilters(status: .running).withoutPlugins([ResourcePluginValues.machine, ResourcePluginValues.cluster])
-                containers = try await client.list(filters: filters).map { $0.id }
+                let filters = ContainerListFilters().withoutPlugins([ResourcePluginValues.machine, ResourcePluginValues.cluster])
+                containers = try await client.list(filters: filters).filter { $0.status.isActive }.map { $0.id }
             } else {
                 // Cluster nodes are managed by `container cluster`, so naming one reports it as not found.
                 let filters = ContainerListFilters().withoutPlugins([ResourcePluginValues.cluster])

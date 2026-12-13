@@ -73,6 +73,10 @@ extension Application {
                 print(containerId)
                 return
             }
+            // Fail before the error path below stops the paused container.
+            if container.status == .paused {
+                throw ContainerizationError(.invalidState, message: "container \(containerId) is paused, unpause it instead")
+            }
 
             for mount in container.configuration.mounts where mount.isVirtiofs {
                 if !FileManager.default.fileExists(atPath: mount.source) {

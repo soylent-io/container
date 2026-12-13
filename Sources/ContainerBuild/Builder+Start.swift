@@ -142,9 +142,19 @@ extension Builder {
                 Self.debugEnabled(inShimArguments: existingContainer.configuration.initProcess.arguments) != debug
 
             switch existingContainer.status {
-            case .running:
+            case .running, .paused:
                 guard imageChanged || cpuChanged || memChanged || envChanged || dnsChanged || sshChanged || debugChanged else {
                     // If image, mem, cpu, env, DNS, SSH and debug are the same, continue using the existing builder
+                    if existingContainer.status == .paused {
+                        do {
+                            try await client.resume(id: existingContainer.id)
+                        } catch {
+                            // Another build may have resumed it first.
+                            guard try await client.get(id: existingContainer.id).status == .running else {
+                                throw error
+                            }
+                        }
+                    }
                     return
                 }
                 // If they changed, stop and delete the existing builder

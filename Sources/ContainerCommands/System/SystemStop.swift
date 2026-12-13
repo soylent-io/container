@@ -82,7 +82,7 @@ extension Application {
                 log.info("waiting for containers to exit")
                 do {
                     for _ in 0..<Self.shutdownTimeoutSeconds {
-                        let runningContainers = try await client.list(filters: ContainerListFilters(status: .running))
+                        let runningContainers = try await client.list().filter { $0.status.isActive }
                         guard !runningContainers.isEmpty else {
                             break
                         }
