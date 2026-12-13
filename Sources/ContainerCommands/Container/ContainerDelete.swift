@@ -63,7 +63,7 @@ extension Application {
                 let filters = ContainerListFilters().withoutPlugins([ResourcePluginValues.machine, ResourcePluginValues.cluster])
                 containers = try await client.list(filters: filters).compactMap { c in
                     // Skip running containers when using --all without --force
-                    if c.status == .running && !force {
+                    if c.status.isActive && !force {
                         return nil
                     }
                     return c.id

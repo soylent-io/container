@@ -63,6 +63,9 @@ extension Application {
             // Bootstrap and process start are both idempotent and don't fail the second time
             // around, however not doing an rpc is always faster :). The other bit is we don't
             // support attach currently, so we can't do `start -a` a second time and have it succeed.
+            if container.status == .paused {
+                throw ContainerizationError(.invalidState, message: "container \(containerId) is paused, unpause it instead")
+            }
             if container.status == .running {
                 if !detach {
                     throw ContainerizationError(

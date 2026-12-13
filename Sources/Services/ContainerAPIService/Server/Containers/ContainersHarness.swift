@@ -151,6 +151,24 @@ public struct ContainersHarness: Sendable {
     }
 
     @Sendable
+    public func pause(_ message: XPCMessage) async throws -> XPCMessage {
+        guard let id = message.string(key: .id) else {
+            throw ContainerizationError(.invalidArgument, message: "id cannot be empty")
+        }
+        try await service.pause(id: id)
+        return message.reply()
+    }
+
+    @Sendable
+    public func resume(_ message: XPCMessage) async throws -> XPCMessage {
+        guard let id = message.string(key: .id) else {
+            throw ContainerizationError(.invalidArgument, message: "id cannot be empty")
+        }
+        try await service.resume(id: id)
+        return message.reply()
+    }
+
+    @Sendable
     public func kill(_ message: XPCMessage) async throws -> XPCMessage {
         let id = message.string(key: .id)
         guard let id else {
