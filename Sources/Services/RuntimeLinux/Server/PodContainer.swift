@@ -14,7 +14,6 @@
 // limitations under the License.
 //===----------------------------------------------------------------------===//
 
-
 import Containerization
 import ContainerizationError
 import ContainerizationOS
@@ -24,6 +23,8 @@ import Foundation
 struct PodContainer: Sendable {
     let pod: LinuxPod
     let id: String
+    /// Whether this container owns the pod: stopping it stops the pod and its VM.
+    let ownsPod: Bool
 
     var interfaces: [any Interface] { pod.interfaces }
 
@@ -65,6 +66,12 @@ struct PodContainer: Sendable {
 
     func resume() async throws { try await pod.resume() }
 
-    /// Stops the whole pod and its VM.
-    func stop() async throws { try await pod.stop() }
+    /// Stops the container. The pod's owner stops the whole pod and its VM.
+    func stop() async throws {
+        if ownsPod {
+            try await pod.stop()
+        } else {
+            try await pod.stopContainer(id)
+        }
+    }
 }

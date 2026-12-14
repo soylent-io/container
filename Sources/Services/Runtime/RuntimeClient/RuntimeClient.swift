@@ -47,10 +47,29 @@ public struct RuntimeClient: Sendable {
 
     /// Create a RuntimeClient by ID and runtime string. The returned client is ready to be used
     /// without additional steps.
-    public static func create(id: String, runtime: String, timeout: Duration = XPCClient.xpcRegistrationTimeout) async throws -> RuntimeClient {
-        let label = Self.machServiceLabel(runtime: runtime, id: id)
+    ///
+    /// For a container that runs in another container's pod, `pod` names the pod's container and
+    /// `guestRoot` is the guest's bundle; the guest is served by the pod container's helper.
+    public static func create(
+        id: String,
+        runtime: String,
+        pod: String? = nil,
+        guestRoot: URL? = nil,
+        timeout: Duration = XPCClient.xpcRegistrationTimeout
+    ) async throws -> RuntimeClient {
+        let label = Self.machServiceLabel(runtime: runtime, id: pod ?? id)
         let client = XPCClient(service: label)
-        let request = XPCMessage(route: RuntimeRoutes.createEndpoint.rawValue)
+        let request: XPCMessage
+        if pod != nil {
+            guard let guestRoot else {
+                throw ContainerizationError(.invalidArgument, message: "no bundle for container \(id)")
+            }
+            request = XPCMessage(route: RuntimeRoutes.createGuestEndpoint.rawValue)
+            request.set(key: RuntimeKeys.id.rawValue, value: id)
+            request.set(key: RuntimeKeys.guestRoot.rawValue, value: guestRoot.path(percentEncoded: false))
+        } else {
+            request = XPCMessage(route: RuntimeRoutes.createEndpoint.rawValue)
+        }
 
         let response: XPCMessage
         do {

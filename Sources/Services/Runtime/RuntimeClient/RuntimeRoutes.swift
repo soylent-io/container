@@ -20,6 +20,8 @@ public enum RuntimeRoutes: String {
 
     /// Create an XPC endpoint for communicating with the runtime service.
     case createEndpoint = "com.apple.container.runtime/createEndpoint"
+    /// Create an XPC endpoint for a container added to this service's pod (`--network container:<id>`).
+    case createGuestEndpoint = "com.apple.container.runtime/createGuestEndpoint"
     /// Shut down the runtime service process. Requires the sandbox to be stopped first.
     case shutdown = "com.apple.container.runtime/shutdown"
 
