@@ -224,6 +224,17 @@ extension RuntimeClient {
         }
     }
 
+    /// Change the memory limit of the running container.
+    public func setMemory(_ bytes: UInt64) async throws {
+        let request = XPCMessage(route: RuntimeRoutes.setMemory.rawValue)
+        request.set(key: RuntimeKeys.memoryInBytes.rawValue, value: bytes)
+        do {
+            try await self.client.send(request)
+        } catch {
+            throw ContainerizationError(.internalError, message: "failed to set the memory of container \(self.id)", cause: error)
+        }
+    }
+
     /// Resume the paused sandbox.
     public func resume() async throws {
         let request = XPCMessage(route: RuntimeRoutes.resume.rawValue)

@@ -67,6 +67,17 @@ struct PodContainer: Sendable {
     func resume() async throws { try await pod.resume() }
 
     /// Stops the container. The pod's owner stops the whole pod and its VM.
+    /// Set the container's memory limit. The pod owner also asks the VM to keep
+    /// only that much plus `overhead`; the guest hands memory back under pressure.
+    func setMemory(_ bytes: UInt64, from current: UInt64, overhead: UInt64) async throws {
+        let limit = { try await pod.setContainerMemoryLimit(id, bytes: bytes) }
+        guard ownsPod else { return try await limit() }
+        // Lower the limit before taking memory away, raise it after giving memory back.
+        if bytes < current { try await limit() }
+        try await pod.setMemoryTarget(bytes + overhead)
+        if bytes >= current { try await limit() }
+    }
+
     func stop() async throws {
         if ownsPod {
             try await pod.stop()

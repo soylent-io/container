@@ -170,6 +170,20 @@ public struct ContainerClient: Sendable {
         }
     }
 
+    /// Change the memory limit of a running container, up to the memory it
+    /// was started with. The VM gives memory above the limit back to the host.
+    /// The change lasts until the container stops.
+    public func setMemory(id: String, bytes: UInt64) async throws {
+        do {
+            let request = XPCMessage(route: .containerSetMemory)
+            request.set(key: .id, value: id)
+            request.set(key: .memoryInBytes, value: bytes)
+            try await xpcClient.send(request)
+        } catch {
+            throw ContainerizationError(.internalError, message: "failed to set the memory of container \(id)", cause: error)
+        }
+    }
+
     /// Resume a paused container.
     public func resume(id: String) async throws {
         do {
