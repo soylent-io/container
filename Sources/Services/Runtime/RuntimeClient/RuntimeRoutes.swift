@@ -39,6 +39,8 @@ public enum RuntimeRoutes: String {
     case pause = "com.apple.container.runtime/pause"
     /// Resume the paused sandbox.
     case resume = "com.apple.container.runtime/resume"
+    /// Change the memory limit of the running container.
+    case setMemory = "com.apple.container.runtime/setMemory"
     /// Open a vsock connection to a port inside the sandbox.
     case dial = "com.apple.container.runtime/dial"
 

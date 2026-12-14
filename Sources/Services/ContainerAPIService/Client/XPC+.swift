@@ -73,6 +73,8 @@ public enum XPCKeys: String {
 
     /// Process request keys.
     case signal
+    /// A memory size in bytes.
+    case memoryInBytes
     case snapshot
     case stdin
     case stdout
@@ -159,6 +161,7 @@ public enum XPCRoute: String {
     case containerKill
     case containerPause
     case containerResume
+    case containerSetMemory
     case containerState
     case containerLogs
     case containerEvent

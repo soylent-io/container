@@ -69,6 +69,7 @@ public struct Application: AsyncLoggableCommand {
                     ContainerStats.self,
                     ContainerStop.self,
                     ContainerUnpause.self,
+                    ContainerUpdate.self,
                     ContainerPrune.self,
                 ]
             ),

@@ -560,6 +560,23 @@ public actor ContainersService {
         try await transition(id, from: .running, to: .paused) { try await $0.pause() }
     }
 
+    /// Change the memory limit of a running container, up to the memory it was started with.
+    public func setMemory(id: String, bytes: UInt64) async throws {
+        try ContainerConfiguration.Resources.validate(memoryInBytes: bytes)
+        try await self.lock.withLock(logMetadata: ["acquirer": "\(#function)", "id": "\(id)"]) { context in
+            let state = try await self.getContainerState(id: id, context: context)
+            guard state.snapshot.status == .running else {
+                throw ContainerizationError(.invalidState, message: "container \(id) is \(state.snapshot.status), not running")
+            }
+            let booted = state.snapshot.configuration.resources.memoryInBytes
+            guard bytes <= booted else {
+                throw ContainerizationError(
+                    .invalidArgument, message: "container \(id) started with \(booted) bytes of memory, it can't get more")
+            }
+            try await state.getClient().setMemory(bytes)
+        }
+    }
+
     /// Resume a paused container.
     public func resume(id: String) async throws {
         try await transition(id, from: .paused, to: .running) { try await $0.resume() }

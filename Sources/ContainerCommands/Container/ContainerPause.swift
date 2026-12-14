@@ -57,7 +57,7 @@ extension Application {
     }
 }
 
-private func forEachContainer(
+func forEachContainer(
     _ containerIds: [String],
     _ operation: (ContainerClient, String) async throws -> Void
 ) async throws {

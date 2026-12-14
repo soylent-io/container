@@ -42,6 +42,8 @@ public actor RuntimeService {
     private let root: URL
     private let interfaceStrategies: [NetworkInterfaceKey: InterfaceStrategy]
     private var container: ContainerInfo?
+    /// The memory limit set by setMemory, while the container runs.
+    private var memoryLimit: UInt64?
     private let monitor: ExitMonitor
     private let eventLoopGroup: any EventLoopGroup
     private var waiters: [String: ExitWaiter] = [:]
@@ -608,6 +610,36 @@ public actor RuntimeService {
         try self.refuseForGuest("resume")
         try await transition(from: .paused, to: .running, "resume") { try await $0.resume() }
         return message.reply()
+    }
+
+    /// Change the memory limit of the running container.
+    ///
+    /// - Parameters:
+    ///   - message: An XPC message with the following parameters:
+    ///     - memoryInBytes: The new limit, at most the memory the container started with.
+    ///
+    /// - Returns: An XPC message with no parameters.
+    @Sendable
+    public func setMemory(_ message: XPCMessage) async throws -> XPCMessage {
+        let bytes = message.uint64(key: RuntimeKeys.memoryInBytes.rawValue)
+        try await self.lock.withLock { [self] _ in
+            guard await self.state == .running else {
+                throw ContainerizationError(.invalidState, message: "cannot set memory: container is not running")
+            }
+            let info = try await getContainer()
+            let booted = info.config.resources.memoryInBytes
+            guard bytes <= booted else {
+                throw ContainerizationError(.invalidArgument, message: "memory \(bytes) is above the \(booted) bytes the container started with")
+            }
+            try await info.container.setMemory(
+                bytes, from: await self.memoryLimit ?? booted, overhead: VMResources.guestMemoryOverhead)
+            await self.setMemoryLimit(bytes)
+        }
+        return message.reply()
+    }
+
+    private func setMemoryLimit(_ bytes: UInt64) {
+        self.memoryLimit = bytes
     }
 
     private func transition(
@@ -1929,6 +1961,7 @@ extension RuntimeService {
 
     private func setContainer(_ info: ContainerInfo) {
         self.container = info
+        self.memoryLimit = nil
     }
 
     private func setNetworkSessions(_ sessions: [XPCClientSession]) {

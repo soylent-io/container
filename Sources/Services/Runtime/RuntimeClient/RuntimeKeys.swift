@@ -31,6 +31,8 @@ public enum RuntimeKeys: String {
     case runtimeServiceEndpoint
     /// The bundle root of a container added to another container's pod.
     case guestRoot
+    /// A memory size in bytes.
+    case memoryInBytes
 
     /// Process request keys.
     case signal

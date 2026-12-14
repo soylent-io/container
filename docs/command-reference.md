@@ -312,6 +312,24 @@ container kill [--all] [--signal <signal>] [--debug] [<container-ids> ...]
 *   `-a, --all`: Kill or signal all running containers
 *   `-s, --signal <signal>`: Signal to send to the container(s) (default: KILL)
 
+### `container update`
+
+Changes the memory limit of running containers, up to the memory they were started with. The VM gives the memory above the limit back to the host; under memory pressure the guest takes it back. The change lasts until the container stops.
+
+**Usage**
+
+```bash
+container update --memory <memory> [--debug] <container-ids> ...
+```
+
+**Arguments**
+
+*   `<container-ids>`: Container IDs
+
+**Options**
+
+*   `-m, --memory <memory>`: Memory limit, with an optional K, M, G, T, or P suffix
+
 ### `container delete (rm)`
 
 Deletes one or more containers. If the container is running, you may force deletion with `--force`. Without a container ID, nothing happens unless `--all` is supplied.
