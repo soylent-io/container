@@ -43,14 +43,28 @@ public struct ServiceManager {
         _ = try runLaunchctlCommand(args: ["bootstrap", domain, plistPath])
     }
 
+    /// How long `deregister` waits for launchd to remove the job.
+    static let removalTimeout: Duration = .seconds(10)
+
     /// Deregister a service by a launchd label.
     public static func deregister(fullServiceLabel label: String) throws {
         _ = try runLaunchctlCommand(args: ["bootout", label])
+        waitUntilRemoved(fullServiceLabel: label)
     }
 
     /// Deregister a service and pass return status
     public static func deregister(fullServiceLabel label: String, status: inout Int32) throws {
         status = try runLaunchctlCommand(args: ["bootout", label])
+        waitUntilRemoved(fullServiceLabel: label)
+    }
+
+    /// `bootout` can return while the job's process is still exiting. Until launchd removes the job, a job
+    /// bootstrapped with the same label fails to load, and its mach services resolve to the exiting process.
+    static func waitUntilRemoved(fullServiceLabel label: String, timeout: Duration = removalTimeout) {
+        let deadline = ContinuousClock.now.advanced(by: timeout)
+        while (try? isRegistered(fullServiceLabel: label)) == true, ContinuousClock.now < deadline {
+            usleep(50_000)
+        }
     }
 
     /// Restart a service by a launchd label.
