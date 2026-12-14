@@ -34,6 +34,9 @@ public struct ContainerConfiguration: Sendable, Codable {
     public var sysctls: [String: String] = [:]
     /// The networks the container will be added to.
     public var networks: [AttachmentConfiguration] = []
+    /// The container whose network this container shares (`--network container:<id>`). The container
+    /// then runs in that container's VM and has no networks of its own.
+    public var networkContainer: String? = nil
     /// The DNS configuration for the container.
     public var dns: DNSConfiguration? = nil
     /// Whether to enable rosetta x86-64 translation for the container.
@@ -82,6 +85,7 @@ public struct ContainerConfiguration: Sendable, Codable {
         case labels
         case sysctls
         case networks
+        case networkContainer
         case dns
         case rosetta
         case initProcess
@@ -120,6 +124,7 @@ public struct ContainerConfiguration: Sendable, Codable {
             networks = []
         }
 
+        networkContainer = try container.decodeIfPresent(String.self, forKey: .networkContainer)
         dns = try container.decodeIfPresent(DNSConfiguration.self, forKey: .dns)
         rosetta = try container.decodeIfPresent(Bool.self, forKey: .rosetta) ?? false
         initProcess = try container.decode(ProcessConfiguration.self, forKey: .initProcess)

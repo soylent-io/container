@@ -24,6 +24,9 @@ struct PodContainer: Sendable {
     let pod: LinuxPod
     let id: String
 
+    /// Whether this container owns the pod: stopping it stops the pod and its VM.
+    var ownsPod: Bool { id == pod.id }
+
     func start() async throws { try await pod.startContainer(id) }
 
     func wait() async throws -> ExitStatus { try await pod.waitContainer(id) }
@@ -57,11 +60,32 @@ struct PodContainer: Sendable {
 
     func dialVsock(port: UInt32) async throws -> FileHandle { try await pod.dialVsock(port: port) }
 
-    /// Pauses the whole VM, so every container in the pod.
-    func pause() async throws { try await pod.pause() }
+    /// Pauses the whole VM, so every container in the pod. Only the pod's owner can.
+    func pause() async throws {
+        try requireOwner("pause")
+        try await pod.pause()
+    }
 
-    func resume() async throws { try await pod.resume() }
+    func resume() async throws {
+        try requireOwner("resume")
+        try await pod.resume()
+    }
 
-    /// Stops the whole pod and its VM.
-    func stop() async throws { try await pod.stop() }
+    private func requireOwner(_ operation: String) throws {
+        guard ownsPod else {
+            throw ContainerizationError(
+                .unsupported,
+                message: "cannot \(operation) a container that shares another container's network: it would \(operation) that container too"
+            )
+        }
+    }
+
+    /// Stops the container. The pod's owner stops the whole pod and its VM.
+    func stop() async throws {
+        if ownsPod {
+            try await pod.stop()
+        } else {
+            try await pod.stopContainer(id)
+        }
+    }
 }
