@@ -275,17 +275,24 @@ public actor RuntimeService {
                 cpus: config.resources.cpus + config.resources.cpuOverhead,
                 memoryInBytes: config.resources.memoryInBytes + VMResources.guestMemoryOverhead
             )
-            let container = try LinuxContainer(id, rootfs: rootfs, vmm: vmm, vm: vmResources, logger: self.log) { czConfig in
-                try Self.configureContainer(czConfig: &czConfig, config: config, dynamicEnv: dynamicEnv, log: self.log)
-                czConfig.interfaces = interfaces
+            let containerConfig = config
+            let podInterfaces = interfaces
+            let pod = try LinuxPod(id, vmm: vmm, vm: vmResources, logger: self.log) { podConfig in
+                // If the host doesn't support this, we'll throw on container creation.
+                podConfig.virtualization = containerConfig.virtualization
+                podConfig.interfaces = podInterfaces
+                podConfig.bootLog = BootLog.file(path: bundle.bootlog, append: true)
+            }
+            try await pod.addContainer(id, rootfs: rootfs) { czConfig in
+                try Self.configureContainer(czConfig: &czConfig, config: containerConfig, dynamicEnv: dynamicEnv, log: self.log)
                 czConfig.process.stdout = stdout
                 czConfig.process.stderr = stderr
                 czConfig.process.stdin = stdin
                 // NOTE: We can support a user providing new entries eventually, but for now craft
                 // a default /etc/hosts.
                 var hostsEntries = [Hosts.Entry.localHostIPV4()]
-                if !interfaces.isEmpty {
-                    let primaryIfaceAddr = interfaces[0].ipv4Address
+                if !podInterfaces.isEmpty {
+                    let primaryIfaceAddr = podInterfaces[0].ipv4Address
                     hostsEntries.append(
                         Hosts.Entry(
                             ipAddress: primaryIfaceAddr.address.description,
@@ -293,11 +300,10 @@ public actor RuntimeService {
                         ))
                 }
                 czConfig.hosts = Hosts(entries: hostsEntries)
-                czConfig.bootLog = BootLog.file(path: bundle.bootlog, append: true)
             }
 
             let ctrInfo = ContainerInfo(
-                container: container,
+                container: PodContainer(pod: pod, id: id),
                 config: config,
                 attachments: attachments,
                 bundle: bundle,
@@ -307,11 +313,11 @@ public actor RuntimeService {
             await self.setNetworkSessions(sessions)
 
             do {
-                try await container.create()
+                try await pod.create()
 
                 try await self.initializeWaiters(for: id)
                 try await self.monitor.registerProcess(id: config.id, onExit: self.onContainerExit)
-                if !container.interfaces.isEmpty {
+                if !podInterfaces.isEmpty {
                     try await self.startSocketForwarders(attachment: attachments[0], publishedPorts: config.publishedPorts)
                 }
                 await self.setState(.booted)
@@ -604,7 +610,7 @@ public actor RuntimeService {
         from: State,
         to: State,
         function: String = #function,
-        _ operation: @escaping @Sendable (LinuxContainer) async throws -> Void
+        _ operation: @escaping @Sendable (PodContainer) async throws -> Void
     ) async throws {
         self.log.debug("enter", metadata: ["func": "\(function)"])
         defer { self.log.debug("exit", metadata: ["func": "\(function)"]) }
@@ -1293,7 +1299,7 @@ public actor RuntimeService {
     }
 
     private static func configureContainer(
-        czConfig: inout LinuxContainer.Configuration,
+        czConfig: inout LinuxPod.ContainerConfiguration,
         config: ContainerConfiguration,
         dynamicEnv: [String: String] = [:],
         log: Logger? = nil,
@@ -1306,8 +1312,6 @@ public actor RuntimeService {
         sysctls["vm.overcommit_memory"] = "1"
         sysctls["vm.max_map_count"] = "262144"
         czConfig.sysctl = sysctls
-        // If the host doesn't support this, we'll throw on container creation.
-        czConfig.virtualization = config.virtualization
         czConfig.useInit = config.useInit
 
         // nil leaves LinuxContainer's own default set in place.
@@ -1392,7 +1396,7 @@ public actor RuntimeService {
     }
 
     private static func configureInitialProcess(
-        czConfig: inout LinuxContainer.Configuration,
+        czConfig: inout LinuxPod.ContainerConfiguration,
         config: ContainerConfiguration,
     ) throws {
         let process = config.initProcess
@@ -1541,7 +1545,7 @@ public actor RuntimeService {
         return container
     }
 
-    private func gracefulStopContainer(_ lc: LinuxContainer, signal: Signal, timeout: Duration) async throws -> ExitStatus {
+    private func gracefulStopContainer(_ lc: PodContainer, signal: Signal, timeout: Duration) async throws -> ExitStatus {
         // Try and gracefully shut down the process. Even if this succeeds we need to power off
         // the vm, but we should try this first always.
         var code = ExitStatus(exitCode: 255)
@@ -1840,7 +1844,7 @@ extension RuntimeService {
     }
 
     private struct ContainerInfo {
-        let container: LinuxContainer
+        let container: PodContainer
         let config: ContainerConfiguration
         let attachments: [Attachment]
         let bundle: ContainerResource.Bundle
