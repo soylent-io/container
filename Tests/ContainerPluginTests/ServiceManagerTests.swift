@@ -52,4 +52,14 @@ struct ServiceManagerTests {
         let label = "\(domain)/com.apple.container.bogus-\(UUID().uuidString)"
         #expect(try !ServiceManager.isRegistered(fullServiceLabel: label))
     }
+
+    @Test
+    func testWaitUntilRemovedReturnsForUnknownLabel() throws {
+        let domain = try ServiceManager.getDomainString()
+        let label = "\(domain)/com.apple.container.bogus-\(UUID().uuidString)"
+        let elapsed = ContinuousClock().measure {
+            ServiceManager.waitUntilRemoved(fullServiceLabel: label)
+        }
+        #expect(elapsed < .seconds(5))
+    }
 }
