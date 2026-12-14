@@ -50,6 +50,29 @@ extension RuntimeLinuxHelper {
             "\(Self.label).\(uuid)"
         }
 
+        /// The routes of a runtime service, for the helper's own container and for guests.
+        static func routes(_ service: RuntimeService) -> [String: XPCServer.RouteHandler] {
+            [
+                RuntimeRoutes.bootstrap.rawValue: XPCServer.route(service.bootstrap),
+                RuntimeRoutes.createProcess.rawValue: XPCServer.route(service.createProcess),
+                RuntimeRoutes.state.rawValue: XPCServer.route(service.state),
+                RuntimeRoutes.stop.rawValue: XPCServer.route(service.stop),
+                RuntimeRoutes.kill.rawValue: XPCServer.route(service.kill),
+                RuntimeRoutes.pause.rawValue: XPCServer.route(service.pause),
+                RuntimeRoutes.resume.rawValue: XPCServer.route(service.resume),
+                RuntimeRoutes.resize.rawValue: XPCServer.route(service.resize),
+                RuntimeRoutes.wait.rawValue: XPCServer.route(service.wait),
+                RuntimeRoutes.start.rawValue: XPCServer.route(service.startProcess),
+                RuntimeRoutes.dial.rawValue: XPCServer.route(service.dial),
+                RuntimeRoutes.shutdown.rawValue: XPCServer.route(service.shutdown),
+                RuntimeRoutes.statistics.rawValue: XPCServer.route(service.statistics),
+                RuntimeRoutes.copyIn.rawValue: XPCServer.route(service.copyIn),
+                RuntimeRoutes.copyOut.rawValue: XPCServer.route(service.copyOut),
+                RuntimeRoutes.snapshotDisk.rawValue: XPCServer.route(service.snapshotDisk),
+                RuntimeRoutes.clean.rawValue: XPCServer.route(service.clean),
+            ]
+        }
+
         func run() async throws {
             let commandName = RuntimeLinuxHelper._commandName
             let logPath = logRoot.map { $0.appending("\(commandName)-\(uuid).log") }
@@ -83,35 +106,25 @@ extension RuntimeLinuxHelper {
                     log: log
                 )
 
+                let guests = GuestServices(
+                    host: server,
+                    interfaceStrategies: interfaceStrategies,
+                    eventLoopGroup: eventLoopGroup,
+                    log: log
+                )
+
                 let endpointServer = XPCServer(
                     identifier: machServiceLabel,
                     routes: [
-                        RuntimeRoutes.createEndpoint.rawValue: XPCServer.route(server.createEndpoint)
+                        RuntimeRoutes.createEndpoint.rawValue: XPCServer.route(server.createEndpoint),
+                        RuntimeRoutes.createGuestEndpoint.rawValue: XPCServer.route(guests.createEndpoint),
                     ],
                     log: log
                 )
 
                 let mainServer = XPCServer(
                     connection: anonymousConnection,
-                    routes: [
-                        RuntimeRoutes.bootstrap.rawValue: XPCServer.route(server.bootstrap),
-                        RuntimeRoutes.createProcess.rawValue: XPCServer.route(server.createProcess),
-                        RuntimeRoutes.state.rawValue: XPCServer.route(server.state),
-                        RuntimeRoutes.stop.rawValue: XPCServer.route(server.stop),
-                        RuntimeRoutes.kill.rawValue: XPCServer.route(server.kill),
-                        RuntimeRoutes.pause.rawValue: XPCServer.route(server.pause),
-                        RuntimeRoutes.resume.rawValue: XPCServer.route(server.resume),
-                        RuntimeRoutes.resize.rawValue: XPCServer.route(server.resize),
-                        RuntimeRoutes.wait.rawValue: XPCServer.route(server.wait),
-                        RuntimeRoutes.start.rawValue: XPCServer.route(server.startProcess),
-                        RuntimeRoutes.dial.rawValue: XPCServer.route(server.dial),
-                        RuntimeRoutes.shutdown.rawValue: XPCServer.route(server.shutdown),
-                        RuntimeRoutes.statistics.rawValue: XPCServer.route(server.statistics),
-                        RuntimeRoutes.copyIn.rawValue: XPCServer.route(server.copyIn),
-                        RuntimeRoutes.copyOut.rawValue: XPCServer.route(server.copyOut),
-                        RuntimeRoutes.snapshotDisk.rawValue: XPCServer.route(server.snapshotDisk),
-                        RuntimeRoutes.clean.rawValue: XPCServer.route(server.clean),
-                    ],
+                    routes: Self.routes(server),
                     log: log
                 )
 

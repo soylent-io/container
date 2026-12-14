@@ -99,6 +99,14 @@ public actor ContainersService {
         }
 
         let runtimePlugins = loader.findPlugins().filter { $0.hasType(.runtime) }
+        // Containers whose network a kept container shares are kept too.
+        let podIDs = Set(
+            directories.compactMap { dir -> String? in
+                guard let loaded = try? Self.getContainerConfiguration(at: dir), !(loaded.1?.autoRemove ?? false) else {
+                    return nil
+                }
+                return loaded.0.networkContainer
+            })
         var results = [String: ContainerState]()
         for dir in directories {
             do {
@@ -111,7 +119,7 @@ public actor ContainersService {
                     )
                 }
 
-                if options?.autoRemove ?? false {
+                if options?.autoRemove ?? false, !podIDs.contains(config.id) {
                     log.info(
                         "reap auto-remove container",
                         metadata: [
@@ -299,6 +307,9 @@ public actor ContainersService {
                 existingNetworks.append(contentsOf: container.snapshot.configuration.networks)
             }
             try AttachmentNameValidator.validate(networks: configuration.networks, existing: existingNetworks)
+            if let networkContainer = configuration.networkContainer {
+                try await self.validateNetworkContainer(networkContainer, for: configuration)
+            }
 
             guard self.runtimePlugins.first(where: { $0.name == configuration.runtimeHandler }) != nil else {
                 throw ContainerizationError(
@@ -396,6 +407,12 @@ public actor ContainersService {
             let path = self.containerRoot.appendingPathComponent(id)
             let (config, _) = try Self.getContainerConfiguration(at: path)
             try AttachmentNameValidator.validateStored(id: id, networks: config.networks)
+
+            if let networkContainer = config.networkContainer {
+                try await self.bootstrapGuest(
+                    id: id, podID: networkContainer, path: path, stdio: stdio, dynamicEnv: dynamicEnv, state: state, context: context)
+                return
+            }
 
             var networkBootstrapInfos = [NetworkBootstrapInfo]()
             for n in config.networks {
@@ -567,6 +584,10 @@ public actor ContainersService {
             var state = try await self.getContainerState(id: id, context: context)
             guard state.snapshot.status == from else {
                 throw ContainerizationError(.invalidState, message: "container \(id) is \(state.snapshot.status), not \(from)")
+            }
+            if to == .paused {
+                // Under the lock, so no guest joins before the pause.
+                try await self.checkNoActiveGuests(of: id, before: "be paused")
             }
             let client = try state.getClient()
             do {
@@ -919,6 +940,13 @@ public actor ContainersService {
         }
 
         let state = try self._getContainerState(id: id)
+        let guests = self.guests(of: id)
+        guard guests.isEmpty else {
+            throw ContainerizationError(
+                .invalidState,
+                message: "container \(id) can not be deleted: containers \(Self.ids(guests)) share its network"
+            )
+        }
         switch state.snapshot.status {
         case .running, .paused:
             if !force {
@@ -1077,10 +1105,13 @@ public actor ContainersService {
 
         // Deregister the service, launchd will terminate the process.
         // This may also fail if the service was already deregistered or
-        // the process was killed externally.
+        // the process was killed externally. A container in another container's
+        // pod has no service of its own.
         do {
-            try ServiceManager.deregister(fullServiceLabel: label)
-            self.log.info("deregistered runtime service", metadata: ["id": "\(id)"])
+            if config.networkContainer == nil {
+                try ServiceManager.deregister(fullServiceLabel: label)
+                self.log.info("deregistered runtime service", metadata: ["id": "\(id)"])
+            }
         } catch {
             self.log.error(
                 "failed to deregister runtime service",
@@ -1096,9 +1127,90 @@ public actor ContainersService {
         await self.setContainerState(id, state, context: context)
 
         let options = try getContainerCreationOptions(id: id)
-        if options.autoRemove {
+        // Keep a container others share the network of; it goes with its last guest.
+        if options.autoRemove && self.guests(of: id).isEmpty {
             try await self.cleanUp(id: id, context: context)
         }
+    }
+
+    /// Checks that a container can share the network of `podID` (`--network container:<id>`).
+    private func validateNetworkContainer(_ podID: String, for configuration: ContainerConfiguration) async throws {
+        guard let pod = self.containers[podID]?.snapshot.configuration else {
+            throw ContainerizationError(.notFound, message: "container \(podID) not found")
+        }
+        if let other = pod.networkContainer {
+            throw ContainerizationError(
+                .invalidArgument, message: "container \(podID) shares the network of \(other); use that container instead")
+        }
+        guard pod.runtimeHandler == configuration.runtimeHandler else {
+            throw ContainerizationError(.invalidArgument, message: "container \(podID) uses runtime \(pod.runtimeHandler)")
+        }
+        // These are VM settings, and the container runs in the VM of `podID`.
+        guard pod.rosetta || !configuration.rosetta, pod.virtualization || !configuration.virtualization else {
+            throw ContainerizationError(
+                .invalidArgument, message: "a container sharing the network of \(podID) can't use rosetta or virtualization unless it does")
+        }
+        guard configuration.networks.isEmpty, configuration.publishedPorts.isEmpty, configuration.publishedSockets.isEmpty else {
+            throw ContainerizationError(
+                .invalidArgument,
+                message: "a container sharing the network of \(podID) can not have networks, published ports or published sockets of its own")
+        }
+    }
+
+    /// Bootstraps a container in the pod of `podID`, served by that container's runtime helper.
+    private func bootstrapGuest(
+        id: String,
+        podID: String,
+        path: URL,
+        stdio: [FileHandle?],
+        dynamicEnv: [String: String],
+        state: ContainerState,
+        context: AsyncLock.Context
+    ) async throws {
+        guard let pod = self.containers[podID], pod.client != nil, pod.snapshot.status == .running else {
+            throw ContainerizationError(.invalidState, message: "container \(podID) must be running to share its network")
+        }
+        // The container holding `podID` may not be the one this container was checked against at create time.
+        try await self.validateNetworkContainer(podID, for: state.snapshot.configuration)
+        var state = state
+        var runtimeClient: RuntimeClient?
+        do {
+            let client = try await RuntimeClient.create(
+                id: id,
+                runtime: state.snapshot.configuration.runtimeHandler,
+                guest: (pod: podID, root: path)
+            )
+            runtimeClient = client
+            try await client.bootstrap(stdio: stdio, networkBootstrapInfos: [], dynamicEnv: dynamicEnv)
+            try await self.exitMonitor.registerProcess(id: id, onExit: self.handleContainerExit)
+            state.client = client
+            await self.setContainerState(id, state, context: context)
+        } catch {
+            await self.exitMonitor.stopTracking(id: id)
+            // Take the guest back out of the pod.
+            try? await runtimeClient?.stop(options: .default)
+            try? await runtimeClient?.shutdown()
+            throw error
+        }
+    }
+
+    /// Fails if containers sharing the network of `id` run in its VM: pausing it would freeze them
+    /// without their runtimes knowing.
+    private func checkNoActiveGuests(of id: String, before operation: String) throws {
+        let activeGuests = self.guests(of: id).filter { $0.client != nil }
+        guard activeGuests.isEmpty else {
+            throw ContainerizationError(
+                .unsupported, message: "container \(id) can not \(operation): containers \(Self.ids(activeGuests)) share its network")
+        }
+    }
+
+    /// The containers sharing the network of `id`.
+    private func guests(of id: String) -> [ContainerState] {
+        self.containers.values.filter { $0.snapshot.configuration.networkContainer == id }
+    }
+
+    private static func ids(_ states: [ContainerState]) -> String {
+        states.map { $0.snapshot.configuration.id }.sorted().joined(separator: ", ")
     }
 
     private static func fullLaunchdServiceLabel(runtimeName: String, instanceId: String) -> String {
@@ -1180,6 +1292,17 @@ public actor ContainersService {
         }
 
         self.containers.removeValue(forKey: id)
+
+        // Remove an auto-remove container that was kept for its last guest.
+        if let podID = config?.networkContainer, let pod = self.containers[podID], pod.client == nil, self.guests(of: podID).isEmpty,
+            (try? getContainerCreationOptions(id: podID))?.autoRemove == true
+        {
+            do {
+                try await self._cleanUp(id: podID)
+            } catch {
+                self.log.error("failed to remove auto-remove container", metadata: ["id": "\(podID)", "error": "\(error)"])
+            }
+        }
     }
 
     private func cleanUp(id: String, context: AsyncLock.Context) async throws {

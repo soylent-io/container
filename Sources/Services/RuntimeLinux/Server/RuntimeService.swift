@@ -53,6 +53,8 @@ public actor RuntimeService {
     private var socketForwarders: [SocketForwarderResult] = []
     private var networkSessions: [XPCClientSession] = []
     private let cleanInterval: Duration?
+    /// Set when this service runs a container in another container's pod (`--network container:<id>`).
+    private let host: RuntimeService?
     private var periodicCleanTask: Task<Void, Never>? = nil
 
     private static let sshAuthSocketGuestPath = "/var/host-services/ssh-auth.sock"
@@ -103,6 +105,7 @@ public actor RuntimeService {
         eventLoopGroup: any EventLoopGroup,
         connection: xpc_connection_t,
         cleanInterval: Duration? = .seconds(3600),
+        host: RuntimeService? = nil,
         log: Logger
     ) {
         self.root = root
@@ -112,7 +115,11 @@ public actor RuntimeService {
         self.eventLoopGroup = eventLoopGroup
         self.connection = connection
         self.cleanInterval = cleanInterval
+        self.host = host
     }
+
+    /// Whether the container stopped or the client shut this service down, so it can't be bootstrapped again.
+    public var isFinished: Bool { self.state == .stopped || self.state == .shuttingDown }
 
     /// Returns an endpoint from an anonymous xpc connection.
     ///
@@ -163,6 +170,11 @@ public actor RuntimeService {
             try bundle.createLogFile()
 
             var config = try bundle.configuration
+
+            if let host = self.host {
+                try await self.bootstrapGuest(host: host, bundle: bundle, config: config, dynamicEnv: dynamicEnv, message: message)
+                return message.reply()
+            }
 
             var kernel = try bundle.kernel
             // Built-in defaults keyed by arg name. Each is applied only if the user did not already
@@ -244,28 +256,7 @@ public actor RuntimeService {
                 }
             }
 
-            let stdio = message.stdio()
-            let containerLog = try FileHandle(forWritingTo: bundle.containerLog)
-            let stdout = {
-                if let h = stdio[1] {
-                    return MultiWriter(handles: [h, containerLog])
-                }
-                return MultiWriter(handles: [containerLog])
-            }()
-
-            let stderr: MultiWriter? = {
-                if !config.initProcess.terminal {
-                    if let h = stdio[2] {
-                        return MultiWriter(handles: [h, containerLog])
-                    }
-                    return MultiWriter(handles: [containerLog])
-                }
-                return nil
-            }()
-
-            let stdin = {
-                stdio[0] ?? nil
-            }()
+            let (stdin, stdout, stderr) = try Self.initProcessIO(message: message, bundle: bundle, config: config)
 
             let id = config.id
             let rootfs = try bundle.containerRootfs.asMount
@@ -277,29 +268,37 @@ public actor RuntimeService {
             )
             let containerConfig = config
             let podInterfaces = interfaces
+            let hostname = Self.hostname(for: config)
+            // NOTE: We can support a user providing new entries eventually, but for now craft
+            // a default /etc/hosts.
+            var hostsEntries = [Hosts.Entry.localHostIPV4()]
+            if !podInterfaces.isEmpty {
+                hostsEntries.append(
+                    Hosts.Entry(
+                        ipAddress: podInterfaces[0].ipv4Address.address.description,
+                        hostnames: [hostname],
+                    ))
+            }
+            let hosts = Hosts(entries: hostsEntries)
+            // The pod's hostname and hosts file apply to every container in it, including
+            // containers that join with `--network container:<id>`.
             let pod = try LinuxPod(id, vmm: vmm, vm: vmResources, logger: self.log) { podConfig in
                 // If the host doesn't support this, we'll throw on container creation.
                 podConfig.virtualization = containerConfig.virtualization
                 podConfig.interfaces = podInterfaces
+                podConfig.hostname = hostname
+                podConfig.hosts = hosts
                 podConfig.bootLog = BootLog.file(path: bundle.bootlog, append: true)
+                #if os(macOS)
+                // Lets containers joining with `--network container:<id>` be added to the running VM.
+                podConfig.extensions.append(VZVirtioFSHotplug())
+                #endif
             }
             try await pod.addContainer(id, rootfs: rootfs) { czConfig in
                 try Self.configureContainer(czConfig: &czConfig, config: containerConfig, dynamicEnv: dynamicEnv, log: self.log)
                 czConfig.process.stdout = stdout
                 czConfig.process.stderr = stderr
                 czConfig.process.stdin = stdin
-                // NOTE: We can support a user providing new entries eventually, but for now craft
-                // a default /etc/hosts.
-                var hostsEntries = [Hosts.Entry.localHostIPV4()]
-                if !podInterfaces.isEmpty {
-                    let primaryIfaceAddr = podInterfaces[0].ipv4Address
-                    hostsEntries.append(
-                        Hosts.Entry(
-                            ipAddress: primaryIfaceAddr.address.description,
-                            hostnames: [czConfig.hostname ?? id],
-                        ))
-                }
-                czConfig.hosts = Hosts(entries: hostsEntries)
             }
 
             let ctrInfo = ContainerInfo(
@@ -1298,6 +1297,13 @@ public actor RuntimeService {
         }
     }
 
+    private static func hostname(for config: ContainerConfiguration) -> String {
+        let hostnameSource = config.networks.first?.options.hostname ?? config.id
+        return hostnameSource.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: true)
+            .first
+            .map { String($0) } ?? config.id
+    }
+
     private static func configureContainer(
         czConfig: inout LinuxPod.ContainerConfiguration,
         config: ContainerConfiguration,
@@ -1373,12 +1379,6 @@ public actor RuntimeService {
             czConfig.sockets.append(socketConfig)
         }
 
-        let hostnameSource = config.networks.first?.options.hostname ?? config.id
-        czConfig.hostname =
-            hostnameSource.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: true)
-            .first
-            .map { String($0) } ?? config.id
-
         if let dns = config.dns {
             czConfig.dns = DNS(
                 nameservers: dns.nameservers, domain: dns.domain,
@@ -1386,6 +1386,107 @@ public actor RuntimeService {
         }
 
         try Self.configureInitialProcess(czConfig: &czConfig, config: config)
+    }
+
+    /// The pod a container joining with `--network container:<id>` is added to, and the network
+    /// it shares.
+    struct PodContext: Sendable {
+        let pod: LinuxPod
+        let attachments: [Attachment]
+        let dns: ContainerConfiguration.DNSConfiguration?
+    }
+
+    func podContext() throws -> PodContext {
+        switch self.state {
+        case .booted, .running:
+            break
+        default:
+            throw ContainerizationError(.invalidState, message: "container must be running to share its network, got: \(self.state)")
+        }
+        let info = try self.getContainer()
+        return PodContext(pod: info.container.pod, attachments: info.attachments, dns: info.config.dns)
+    }
+
+    /// Adds a guest container to this service's pod, holding `lock` so the pod can't stop meanwhile.
+    func addGuest(
+        _ id: String,
+        rootfs: Containerization.Mount,
+        configuration: @escaping @Sendable (inout LinuxPod.ContainerConfiguration) throws -> Void
+    ) async throws {
+        try await self.lock.withLock { [self] _ in
+            try await self.podContext().pod.addContainer(id, rootfs: rootfs, configuration: configuration)
+        }
+    }
+
+    /// Adds this service's container to the host container's pod. Its network, hostname and hosts
+    /// file are the pod's.
+    private func bootstrapGuest(
+        host: RuntimeService,
+        bundle: ContainerResource.Bundle,
+        config: ContainerConfiguration,
+        dynamicEnv: [String: String],
+        message: XPCMessage
+    ) async throws {
+        let context = try await host.podContext()
+        var config = config
+        if let dns = config.dns, dns.nameservers.isEmpty {
+            config.dns = ContainerConfiguration.DNSConfiguration(
+                nameservers: context.dns?.nameservers ?? self.getDefaultNameservers(from: context.attachments),
+                domain: dns.domain,
+                searchDomains: dns.searchDomains,
+                options: dns.options
+            )
+        }
+        let (stdin, stdout, stderr) = try Self.initProcessIO(message: message, bundle: bundle, config: config)
+
+        let id = config.id
+        do {
+            try await host.addGuest(id, rootfs: try bundle.containerRootfs.asMount) { [config] czConfig in
+                try Self.configureContainer(czConfig: &czConfig, config: config, dynamicEnv: dynamicEnv, log: self.log)
+                czConfig.process.stdout = stdout
+                czConfig.process.stderr = stderr
+                czConfig.process.stdin = stdin
+            }
+        } catch {
+            try? stdin?.close()
+            try? stdout.close()
+            try? stderr?.close()
+            throw error
+        }
+
+        let ctrInfo = ContainerInfo(
+            container: PodContainer(pod: context.pod, id: id),
+            config: config,
+            attachments: context.attachments,
+            bundle: bundle,
+            io: (in: stdin, out: stdout, err: stderr)
+        )
+        self.setContainer(ctrInfo)
+        do {
+            try self.initializeWaiters(for: id)
+            try await self.monitor.registerProcess(id: id, onExit: self.onContainerExit)
+            self.setState(.booted)
+        } catch {
+            try? await self.cleanUpContainer(containerInfo: ctrInfo)
+            self.setState(.stopped)
+            throw error
+        }
+    }
+
+    /// The init process's stdio: the client's handles, with stdout and stderr also written to the container log.
+    private static func initProcessIO(
+        message: XPCMessage,
+        bundle: ContainerResource.Bundle,
+        config: ContainerConfiguration
+    ) throws -> (in: FileHandle?, out: MultiWriter, err: MultiWriter?) {
+        let stdio = message.stdio()
+        let containerLog = try FileHandle(forWritingTo: bundle.containerLog)
+        let stdout = MultiWriter(handles: [stdio[1], containerLog].compactMap { $0 })
+        var stderr: MultiWriter? = nil
+        if !config.initProcess.terminal {
+            stderr = MultiWriter(handles: [stdio[2], containerLog].compactMap { $0 })
+        }
+        return (stdio[0] ?? nil, stdout, stderr)
     }
 
     private nonisolated func getDefaultNameservers(from attachments: [Attachment]) -> [String] {

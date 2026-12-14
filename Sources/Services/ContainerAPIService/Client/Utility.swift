@@ -33,6 +33,8 @@ import TerminalProgress
 public struct Utility {
     static let publishedPortCountLimit = 64
     private static let runtimePrefix = "container-runtime-"
+    /// `--network container:<id>` shares the network of container `<id>`.
+    static let containerNetworkPrefix = "container:"
 
     public static func createContainerID(name: String?) -> String {
         guard let name else {
@@ -219,13 +221,24 @@ public struct Utility {
         config.virtualization = management.virtualization
 
         // Parse network specifications with properties
-        let parsedNetworks = try management.networks.map { try Parser.network($0) }
-        if management.networks.contains(NetworkClient.noNetworkName) {
+        if let containerNetwork = management.networks.first(where: { $0.hasPrefix(Self.containerNetworkPrefix) }) {
+            guard management.networks.count == 1 else {
+                throw ContainerizationError(
+                    .unsupported, message: "no other networks may be used along with network \(Self.containerNetworkPrefix)<id>")
+            }
+            let podID = String(containerNetwork.dropFirst(Self.containerNetworkPrefix.count))
+            guard !podID.isEmpty, !podID.contains(",") else {
+                throw ContainerizationError(.invalidArgument, message: "network \(containerNetwork) must name just a container, with no options")
+            }
+            config.networkContainer = podID
+            config.networks = []
+        } else if management.networks.contains(NetworkClient.noNetworkName) {
             guard management.networks.count == 1 else {
                 throw ContainerizationError(.unsupported, message: "no other networks may be created along with network \(NetworkClient.noNetworkName)")
             }
             config.networks = []
         } else {
+            let parsedNetworks = try management.networks.map { try Parser.network($0) }
             let networkClient = NetworkClient()
             let builtinNetworkId = try await networkClient.builtin?.id
             config.networks = try getAttachmentConfigurations(

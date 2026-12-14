@@ -29,6 +29,8 @@ public enum RuntimeKeys: String {
     case stopOptions
     /// An endpoint to talk to the runtime service.
     case runtimeServiceEndpoint
+    /// The bundle root of a container added to another container's pod.
+    case guestRoot
 
     /// Process request keys.
     case signal
