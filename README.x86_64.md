@@ -51,6 +51,9 @@ These apply on Apple silicon too.
   (apple/container#2275). Idle networks keep their bridge, routes and NAT rules up. The network
   helper stops the interface on every exit, within a few seconds.
 
+Which of these changes are offered upstream, and in which PRs:
+[upstream.md](https://github.com/soylent-io/containerization/blob/intel-host/openspec/reference/intel-host/upstream.md).
+
 ## Build
 
 As upstream ([BUILDING.md](./BUILDING.md)), natively on the Intel Mac, with these differences:
