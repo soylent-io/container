@@ -74,7 +74,13 @@ struct PodContainer: Sendable {
         guard ownsPod else { return try await limit() }
         // Lower the limit before taking memory away, raise it after giving memory back.
         if bytes < current { try await limit() }
-        try await pod.setMemoryTarget(bytes + overhead)
+        let mib: UInt64 = 1 << 20
+        let target = (min(bytes + overhead, pod.memoryInBytes) + mib - 1) & ~(mib - 1)
+        try await pod.withVirtualMachineInstance { vm in
+            // Only VZ VMs have a memory balloon.
+            guard let vm = vm as? VZVirtualMachineInstance else { return }
+            try await vm.setTargetVirtualMachineMemory(size: target)
+        }
         if bytes >= current { try await limit() }
     }
 

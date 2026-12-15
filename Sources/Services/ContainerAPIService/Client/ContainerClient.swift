@@ -171,7 +171,7 @@ public struct ContainerClient: Sendable {
     }
 
     /// Change the memory limit of a running container, up to the memory it
-    /// was started with. The VM gives memory above the limit back to the host.
+    /// was started with. The VM's memory balloon takes the memory above the limit from the guest.
     /// The change lasts until the container stops.
     public func setMemory(id: String, bytes: UInt64) async throws {
         do {
