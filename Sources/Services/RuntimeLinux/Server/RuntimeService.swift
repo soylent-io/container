@@ -42,6 +42,8 @@ public actor RuntimeService {
     private let root: URL
     private let interfaceStrategies: [NetworkInterfaceKey: InterfaceStrategy]
     private var container: ContainerInfo?
+    /// The memory limit set by setMemory, while the container runs.
+    private var memoryLimit: UInt64?
     private let monitor: ExitMonitor
     private let eventLoopGroup: any EventLoopGroup
     private var waiters: [String: ExitWaiter] = [:]
@@ -603,6 +605,39 @@ public actor RuntimeService {
     public func resume(_ message: XPCMessage) async throws -> XPCMessage {
         try await transition(from: .paused, to: .running) { try await $0.resume() }
         return message.reply()
+    }
+
+    /// Change the memory limit of the running container.
+    ///
+    /// - Parameters:
+    ///   - message: An XPC message with the following parameters:
+    ///     - memoryInBytes: The new limit, at most the memory the container started with.
+    ///
+    /// - Returns: An XPC message with no parameters.
+    @Sendable
+    public func setMemory(_ message: XPCMessage) async throws -> XPCMessage {
+        self.log.debug("enter", metadata: ["func": "\(#function)"])
+        defer { self.log.debug("exit", metadata: ["func": "\(#function)"]) }
+
+        let bytes = message.uint64(key: RuntimeKeys.memoryInBytes.rawValue)
+        try ContainerConfiguration.Resources.validate(memoryInBytes: bytes)
+        try await self.lock.withLock { [self] _ in
+            guard await self.state == .running else {
+                throw ContainerizationError(.invalidState, message: "cannot set memory: container is not running")
+            }
+            let info = try await getContainer()
+            let booted = info.config.resources.memoryInBytes
+            guard bytes <= booted else {
+                throw ContainerizationError(.invalidArgument, message: "container started with \(booted) bytes of memory, it can't get more")
+            }
+            try await info.container.setMemory(bytes, from: await self.memoryLimit ?? booted)
+            await self.setMemoryLimit(bytes)
+        }
+        return message.reply()
+    }
+
+    private func setMemoryLimit(_ bytes: UInt64) {
+        self.memoryLimit = bytes
     }
 
     private func transition(

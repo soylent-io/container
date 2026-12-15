@@ -60,6 +60,7 @@ extension RuntimeLinuxHelper {
                 RuntimeRoutes.kill.rawValue: XPCServer.route(service.kill),
                 RuntimeRoutes.pause.rawValue: XPCServer.route(service.pause),
                 RuntimeRoutes.resume.rawValue: XPCServer.route(service.resume),
+                RuntimeRoutes.setMemory.rawValue: XPCServer.route(service.setMemory),
                 RuntimeRoutes.resize.rawValue: XPCServer.route(service.resize),
                 RuntimeRoutes.wait.rawValue: XPCServer.route(service.wait),
                 RuntimeRoutes.start.rawValue: XPCServer.route(service.startProcess),
