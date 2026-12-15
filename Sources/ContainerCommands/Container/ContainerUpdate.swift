@@ -26,7 +26,7 @@ extension Application {
             abstract: "Update the resources of one or more running containers",
             discussion: """
                 --memory sets the container's memory limit, up to the memory it was started with. \
-                The VM gives the memory above the limit back to the host. The change lasts until the container stops.
+                The VM's memory balloon takes the memory above the limit from the guest. The change lasts until the container stops.
                 """)
 
         @OptionGroup

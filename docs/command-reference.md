@@ -314,7 +314,7 @@ container kill [--all] [--signal <signal>] [--debug] [<container-ids> ...]
 
 ### `container update`
 
-Changes the memory limit of running containers, up to the memory they were started with. The VM gives the memory above the limit back to the host; under memory pressure the guest takes it back. The change lasts until the container stops.
+Changes the memory limit of running containers, up to the memory they were started with. The VM's memory balloon takes the memory above the limit from the guest; under memory pressure the guest takes it back. Whether macOS then frees that memory depends on Virtualization.framework. The change lasts until the container stops.
 
 **Usage**
 
