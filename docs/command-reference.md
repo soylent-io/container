@@ -340,6 +340,24 @@ container unpause [--debug] <container-ids> ...
 
 *   `<container-ids>`: Container IDs
 
+### `container update`
+
+Changes the memory limit of running containers, up to the memory they were started with. The VM's memory balloon asks the guest for the memory above the limit, and the guest gives it back as it can; a container sharing another container's network only gets the limit. Whether macOS then frees that memory depends on Virtualization.framework. Lowering the limit below what the container uses makes the kernel reclaim memory and, if it can't, kill processes in the container. The change lasts until the container stops.
+
+**Usage**
+
+```bash
+container update --memory <memory> [--debug] <container-ids> ...
+```
+
+**Arguments**
+
+*   `<container-ids>`: Container IDs
+
+**Options**
+
+*   `-m, --memory <memory>`: Memory limit, with an optional K, M, G, T, or P suffix
+
 ### `container delete (rm)`
 
 Deletes one or more containers. If the container is running, you may force deletion with `--force`. Without a container ID, nothing happens unless `--all` is supplied.

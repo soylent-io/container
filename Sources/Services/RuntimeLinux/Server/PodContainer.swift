@@ -80,6 +80,43 @@ struct PodContainer: Sendable {
         }
     }
 
+    /// Set the container's memory limit, changed from `current`. The pod owner also asks the VM's
+    /// balloon to keep only that much plus the guest overhead.
+    func setMemory(_ bytes: UInt64, from current: UInt64) async throws {
+        guard ownsPod else {
+            return try await pod.setContainerMemoryLimit(id, bytes: bytes)
+        }
+        // Lower the limit before taking memory away, raise it after giving memory back,
+        // and undo the first step if the second fails.
+        if bytes < current {
+            try await pod.setContainerMemoryLimit(id, bytes: bytes)
+            do {
+                try await setBalloonTarget(for: bytes)
+            } catch {
+                try? await pod.setContainerMemoryLimit(id, bytes: current)
+                throw error
+            }
+        } else {
+            try await setBalloonTarget(for: bytes)
+            do {
+                try await pod.setContainerMemoryLimit(id, bytes: bytes)
+            } catch {
+                try? await setBalloonTarget(for: current)
+                throw error
+            }
+        }
+    }
+
+    private func setBalloonTarget(for limit: UInt64) async throws {
+        let mib: UInt64 = 1 << 20
+        let target = (limit + VMResources.guestMemoryOverhead + mib - 1) & ~(mib - 1)
+        try await pod.withVirtualMachineInstance { vm in
+            // Only VZ VMs have a memory balloon.
+            guard let vm = vm as? VZVirtualMachineInstance else { return }
+            try await vm.setTargetVirtualMachineMemory(size: target)
+        }
+    }
+
     /// Stops the container. The pod's owner stops the whole pod and its VM.
     func stop() async throws {
         if ownsPod {
