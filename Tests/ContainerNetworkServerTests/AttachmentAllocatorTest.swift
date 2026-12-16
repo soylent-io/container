@@ -361,6 +361,7 @@ struct AttachmentAllocatorTest {
         #expect(try await allocator.match(name: "two-alias.test.") == nil)
         #expect(try await allocator.match(name: "one-alias.test.")?.index == first)
     }
+
     @Test func testAllocateRequestedIndex() async throws {
         let allocator = try AttachmentAllocator(lower: 100, size: 10)
 
@@ -377,14 +378,17 @@ struct AttachmentAllocatorTest {
         let allocator = try AttachmentAllocator(lower: 100, size: 10)
         try await allocator.allocate(hostname: "host1", index: 105)
 
-        await #expect(throws: ContainerizationError.self) {
-            try await allocator.allocate(hostname: "host2", index: 105)
-        }
-        await #expect(throws: ContainerizationError.self) {
-            try await allocator.allocate(hostname: "host1", index: 106)
-        }
-        await #expect(throws: ContainerizationError.self) {
-            try await allocator.allocate(hostname: "host3", index: 110)
+        let cases: [(hostname: String, index: UInt32, code: ContainerizationError.Code)] = [
+            ("host2", 105, .exists),
+            ("host1", 106, .exists),
+            ("host3", 99, .invalidArgument),
+            ("host3", 110, .invalidArgument),
+        ]
+        for c in cases {
+            let error = await #expect(throws: ContainerizationError.self) {
+                try await allocator.allocate(hostname: c.hostname, index: c.index)
+            }
+            #expect(error?.code == c.code)
         }
         // A failed request leaves the hostname free.
         #expect(try await allocator.lookup(hostname: "host2") == nil)
