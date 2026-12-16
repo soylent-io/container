@@ -58,7 +58,7 @@ struct ServiceManagerTests {
         let domain = try ServiceManager.getDomainString()
         let label = "\(domain)/com.apple.container.bogus-\(UUID().uuidString)"
         let elapsed = ContinuousClock().measure {
-            ServiceManager.waitUntilRemoved(fullServiceLabel: label, timeout: .seconds(5))
+            ServiceManager.waitUntilRemoved(fullServiceLabel: label)
         }
         #expect(elapsed < .seconds(5))
     }
