@@ -312,9 +312,37 @@ container kill [--all] [--signal <signal>] [--debug] [<container-ids> ...]
 *   `-a, --all`: Kill or signal all running containers
 *   `-s, --signal <signal>`: Signal to send to the container(s) (default: KILL)
 
+### `container pause`
+
+Pauses running containers by suspending their VMs. Sending a signal to a paused container, or stopping it, resumes it first.
+
+**Usage**
+
+```bash
+container pause [--debug] <container-ids> ...
+```
+
+**Arguments**
+
+*   `<container-ids>`: Container IDs
+
+### `container unpause`
+
+Resumes paused containers.
+
+**Usage**
+
+```bash
+container unpause [--debug] <container-ids> ...
+```
+
+**Arguments**
+
+*   `<container-ids>`: Container IDs
+
 ### `container update`
 
-Changes the memory limit of running containers, up to the memory they were started with. The VM's memory balloon takes the memory above the limit from the guest; under memory pressure the guest takes it back. Whether macOS then frees that memory depends on Virtualization.framework. The change lasts until the container stops.
+Changes the memory limit of running containers, up to the memory they were started with. The VM's memory balloon asks the guest for the memory above the limit, and the guest gives it back as it can; a container sharing another container's network only gets the limit. Whether macOS then frees that memory depends on Virtualization.framework. Lowering the limit below what the container uses makes the kernel reclaim memory and, if it can't, kill processes in the container. The change lasts until the container stops.
 
 **Usage**
 

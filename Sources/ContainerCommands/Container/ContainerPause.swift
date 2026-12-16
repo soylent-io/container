@@ -64,7 +64,9 @@ func forEachContainer(
     let client = ContainerClient()
     // Cluster nodes are managed by `container cluster`, so naming one reports it as not found.
     let filters = ContainerListFilters().withoutPlugins([ResourcePluginValues.cluster])
-    let (found, notFoundErrors) = try await client.findContainers(named: containerIds, filters: filters)
+    var seen = Set<String>()
+    let ids = containerIds.filter { seen.insert($0).inserted }
+    let (found, notFoundErrors) = try await client.findContainers(named: ids, filters: filters)
     var errors: [any Error] = notFoundErrors
     for container in found {
         do {

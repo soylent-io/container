@@ -99,6 +99,14 @@ public actor ContainersService {
         }
 
         let runtimePlugins = loader.findPlugins().filter { $0.hasType(.runtime) }
+        // Containers whose network a kept container shares are kept too.
+        let podIDs = Set(
+            directories.compactMap { dir -> String? in
+                guard let loaded = try? Self.getContainerConfiguration(at: dir), !(loaded.1?.autoRemove ?? false) else {
+                    return nil
+                }
+                return loaded.0.networkContainer
+            })
         var results = [String: ContainerState]()
         for dir in directories {
             do {
@@ -111,7 +119,7 @@ public actor ContainersService {
                     )
                 }
 
-                if options?.autoRemove ?? false {
+                if options?.autoRemove ?? false, !podIDs.contains(config.id) {
                     log.info(
                         "reap auto-remove container",
                         metadata: [
@@ -564,15 +572,13 @@ public actor ContainersService {
     public func setMemory(id: String, bytes: UInt64) async throws {
         try ContainerConfiguration.Resources.validate(memoryInBytes: bytes)
         try await self.lock.withLock(logMetadata: ["acquirer": "\(#function)", "id": "\(id)"]) { context in
+            // Shrinking the VM would squeeze the containers sharing it.
+            try await self.checkNoActiveGuests(of: id, before: "have its memory changed")
             let state = try await self.getContainerState(id: id, context: context)
             guard state.snapshot.status == .running else {
                 throw ContainerizationError(.invalidState, message: "container \(id) is \(state.snapshot.status), not running")
             }
-            let booted = state.snapshot.configuration.resources.memoryInBytes
-            guard bytes <= booted else {
-                throw ContainerizationError(
-                    .invalidArgument, message: "container \(id) started with \(booted) bytes of memory, it can't get more")
-            }
+            // The runtime checks the limit against the memory the container started with.
             try await state.getClient().setMemory(bytes)
         }
     }
@@ -587,14 +593,32 @@ public actor ContainersService {
         _ id: String,
         from: RuntimeStatus,
         to: RuntimeStatus,
-        _ operation: (@Sendable (RuntimeClient) async throws -> Void)? = nil
+        _ operation: @escaping @Sendable (RuntimeClient) async throws -> Void
     ) async throws {
         try await self.lock.withLock(logMetadata: ["acquirer": "\(#function)", "id": "\(id)"]) { context in
             var state = try await self.getContainerState(id: id, context: context)
             guard state.snapshot.status == from else {
                 throw ContainerizationError(.invalidState, message: "container \(id) is \(state.snapshot.status), not \(from)")
             }
-            try await operation?(state.getClient())
+            if to == .paused {
+                // Under the lock, so no guest joins before the pause.
+                try await self.checkNoActiveGuests(of: id, before: "be paused")
+            }
+            let client = try state.getClient()
+            do {
+                try await operation(client)
+            } catch {
+                // The runtime may have changed state before failing, or be in `to` already.
+                guard let status = try? await client.state().status, status == from || status == to else {
+                    throw error
+                }
+                state.snapshot.status = status
+                await self.setContainerState(id, state, context: context)
+                guard status == to else {
+                    throw error
+                }
+                return
+            }
             state.snapshot.status = to
             await self.setContainerState(id, state, context: context)
         }
@@ -624,16 +648,35 @@ public actor ContainersService {
 
         let state = try self._getContainerState(id: id)
         let client = try state.getClient()
-        try await client.kill(processID, signal: signal)
+        do {
+            try await client.kill(processID, signal: signal)
+        } catch {
+            await syncResumed(id: id, client: client)
+            throw error
+        }
 
         // SIGKILL is guaranteed to terminate the target. When directed at the
         // container's init process, follow up with the same API-server cleanup
         // that `stop` performs.
         if processID == id, (try? Signal(signal)) == .kill {
             try await handleContainerExit(id: id)
-        } else if state.snapshot.status == .paused {
-            // The runtime resumed the container to deliver the signal.
-            try? await transition(id, from: .paused, to: .running)
+        } else {
+            await syncResumed(id: id, client: client)
+        }
+    }
+
+    /// The runtime resumes a paused container to deliver a signal; mark it running if it did.
+    private func syncResumed(id: String, client: RuntimeClient) async {
+        guard (try? self._getContainerState(id: id))?.snapshot.status == .paused else {
+            return
+        }
+        try? await self.lock.withLock(logMetadata: ["acquirer": "\(#function)", "id": "\(id)"]) { context in
+            var state = try await self.getContainerState(id: id, context: context)
+            guard state.snapshot.status == .paused, try await client.state().status == .running else {
+                return
+            }
+            state.snapshot.status = .running
+            await self.setContainerState(id, state, context: context)
         }
     }
 
@@ -912,13 +955,11 @@ public actor ContainersService {
         }
 
         let state = try self._getContainerState(id: id)
-        let guests = self.containers.values
-            .filter { $0.snapshot.configuration.networkContainer == id }
-            .map { $0.snapshot.configuration.id }
+        let guests = self.guests(of: id)
         guard guests.isEmpty else {
             throw ContainerizationError(
                 .invalidState,
-                message: "container \(id) can not be deleted: containers \(guests.sorted().joined(separator: ", ")) share its network"
+                message: "container \(id) can not be deleted: containers \(Self.ids(guests)) share its network"
             )
         }
         switch state.snapshot.status {
@@ -1101,7 +1142,8 @@ public actor ContainersService {
         await self.setContainerState(id, state, context: context)
 
         let options = try getContainerCreationOptions(id: id)
-        if options.autoRemove {
+        // Keep a container others share the network of; it goes with its last guest.
+        if options.autoRemove && self.guests(of: id).isEmpty {
             try await self.cleanUp(id: id, context: context)
         }
     }
@@ -1111,16 +1153,22 @@ public actor ContainersService {
         guard let pod = self.containers[podID]?.snapshot.configuration else {
             throw ContainerizationError(.notFound, message: "container \(podID) not found")
         }
-        guard pod.networkContainer == nil else {
+        if let other = pod.networkContainer {
             throw ContainerizationError(
-                .invalidArgument, message: "container \(podID) shares the network of \(pod.networkContainer!); use that container instead")
+                .invalidArgument, message: "container \(podID) shares the network of \(other); use that container instead")
         }
         guard pod.runtimeHandler == configuration.runtimeHandler else {
             throw ContainerizationError(.invalidArgument, message: "container \(podID) uses runtime \(pod.runtimeHandler)")
         }
-        guard configuration.networks.isEmpty, configuration.publishedPorts.isEmpty else {
+        // These are VM settings, and the container runs in the VM of `podID`.
+        guard pod.rosetta || !configuration.rosetta, pod.virtualization || !configuration.virtualization else {
             throw ContainerizationError(
-                .invalidArgument, message: "a container sharing the network of \(podID) can not have networks or published ports of its own")
+                .invalidArgument, message: "a container sharing the network of \(podID) can't use rosetta or virtualization unless it does")
+        }
+        guard configuration.networks.isEmpty, configuration.publishedPorts.isEmpty, configuration.publishedSockets.isEmpty else {
+            throw ContainerizationError(
+                .invalidArgument,
+                message: "a container sharing the network of \(podID) can not have networks, published ports or published sockets of its own")
         }
     }
 
@@ -1137,22 +1185,47 @@ public actor ContainersService {
         guard let pod = self.containers[podID], pod.client != nil, pod.snapshot.status == .running else {
             throw ContainerizationError(.invalidState, message: "container \(podID) must be running to share its network")
         }
+        // The container holding `podID` may not be the one this container was checked against at create time.
+        try await self.validateNetworkContainer(podID, for: state.snapshot.configuration)
         var state = state
+        var runtimeClient: RuntimeClient?
         do {
-            let runtimeClient = try await RuntimeClient.create(
+            let client = try await RuntimeClient.create(
                 id: id,
                 runtime: state.snapshot.configuration.runtimeHandler,
-                pod: podID,
-                guestRoot: path
+                guest: (pod: podID, root: path)
             )
-            try await runtimeClient.bootstrap(stdio: stdio, networkBootstrapInfos: [], dynamicEnv: dynamicEnv)
+            runtimeClient = client
+            try await client.bootstrap(stdio: stdio, networkBootstrapInfos: [], dynamicEnv: dynamicEnv)
             try await self.exitMonitor.registerProcess(id: id, onExit: self.handleContainerExit)
-            state.client = runtimeClient
+            state.client = client
             await self.setContainerState(id, state, context: context)
         } catch {
             await self.exitMonitor.stopTracking(id: id)
+            // Take the guest back out of the pod.
+            try? await runtimeClient?.stop(options: .default)
+            try? await runtimeClient?.shutdown()
             throw error
         }
+    }
+
+    /// Fails if containers sharing the network of `id` run in its VM: pausing it would freeze them
+    /// without their runtimes knowing.
+    private func checkNoActiveGuests(of id: String, before operation: String) throws {
+        let activeGuests = self.guests(of: id).filter { $0.client != nil }
+        guard activeGuests.isEmpty else {
+            throw ContainerizationError(
+                .unsupported, message: "container \(id) can not \(operation): containers \(Self.ids(activeGuests)) share its network")
+        }
+    }
+
+    /// The containers sharing the network of `id`.
+    private func guests(of id: String) -> [ContainerState] {
+        self.containers.values.filter { $0.snapshot.configuration.networkContainer == id }
+    }
+
+    private static func ids(_ states: [ContainerState]) -> String {
+        states.map { $0.snapshot.configuration.id }.sorted().joined(separator: ", ")
     }
 
     private static func fullLaunchdServiceLabel(runtimeName: String, instanceId: String) -> String {
@@ -1234,6 +1307,17 @@ public actor ContainersService {
         }
 
         self.containers.removeValue(forKey: id)
+
+        // Remove an auto-remove container that was kept for its last guest.
+        if let podID = config?.networkContainer, let pod = self.containers[podID], pod.client == nil, self.guests(of: podID).isEmpty,
+            (try? getContainerCreationOptions(id: podID))?.autoRemove == true
+        {
+            do {
+                try await self._cleanUp(id: podID)
+            } catch {
+                self.log.error("failed to remove auto-remove container", metadata: ["id": "\(podID)", "error": "\(error)"])
+            }
+        }
     }
 
     private func cleanUp(id: String, context: AsyncLock.Context) async throws {

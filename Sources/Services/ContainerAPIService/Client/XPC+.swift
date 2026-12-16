@@ -60,6 +60,8 @@ public enum XPCKeys: String {
     case archive
     /// Special-case environment variables recomputed on each container start
     case dynamicEnv
+    /// A memory size in bytes.
+    case memoryInBytes
 
     /// Health check request.
     case ping
@@ -73,8 +75,6 @@ public enum XPCKeys: String {
 
     /// Process request keys.
     case signal
-    /// A memory size in bytes.
-    case memoryInBytes
     case snapshot
     case stdin
     case stdout
