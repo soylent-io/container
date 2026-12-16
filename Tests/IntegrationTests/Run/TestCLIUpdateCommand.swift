@@ -30,15 +30,18 @@ struct TestCLIUpdateCommand {
                 let line = try f.doExec(c, cmd: ["grep", "MemFree", "/proc/meminfo"])
                 return (line.split(separator: " ").dropFirst().first.flatMap { Int($0) } ?? 0) / 1024
             }
+            func memoryMax() throws -> String {
+                try f.doExec(c, cmd: ["cat", "/sys/fs/cgroup/memory.max"]).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
             let free = try memFreeMiB()
 
             // The limit goes to the cgroup, and the VM gives the rest back to the host.
             try f.run(["update", "--memory", "256M", c]).check()
-            #expect(try f.doExec(c, cmd: ["cat", "/sys/fs/cgroup/memory.max"]).trimmingCharacters(in: .whitespacesAndNewlines) == "268435456")
+            #expect(try memoryMax() == "268435456")
             try await f.retry(attempts: 30) { try memFreeMiB() < free - 500 }
 
             try f.run(["update", "--memory", "1G", c]).check()
-            #expect(try f.doExec(c, cmd: ["cat", "/sys/fs/cgroup/memory.max"]).trimmingCharacters(in: .whitespacesAndNewlines) == "1073741824")
+            #expect(try memoryMax() == "1073741824")
             try await f.retry(attempts: 30) { try memFreeMiB() > free - 100 }
 
             // Not above the memory the container started with, and only while running.

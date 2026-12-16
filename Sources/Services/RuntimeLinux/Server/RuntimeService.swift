@@ -120,8 +120,8 @@ public actor RuntimeService {
         self.host = host
     }
 
-    /// Whether the client shut this service down.
-    public var isShuttingDown: Bool { self.state == .shuttingDown }
+    /// Whether the container stopped or the client shut this service down, so it can't be bootstrapped again.
+    public var isFinished: Bool { self.state == .stopped || self.state == .shuttingDown }
 
     /// Returns an endpoint from an anonymous xpc connection.
     ///
@@ -291,16 +291,7 @@ public actor RuntimeService {
             )
             let containerConfig = config
             let podInterfaces = interfaces
-            let pod = try LinuxPod(id, vmm: vmm, vm: vmResources, logger: self.log) { podConfig in
-                // If the host doesn't support this, we'll throw on container creation.
-                podConfig.virtualization = containerConfig.virtualization
-                podConfig.interfaces = podInterfaces
-                podConfig.bootLog = BootLog.file(path: bundle.bootlog, append: true)
-                #if os(macOS)
-                // Lets containers joining with `--network container:<id>` be added to the running VM.
-                podConfig.extensions.append(VZVirtioFSHotplug())
-                #endif
-            }
+            let hostname = Self.hostname(for: config)
             // NOTE: We can support a user providing new entries eventually, but for now craft
             // a default /etc/hosts.
             var hostsEntries = [Hosts.Entry.localHostIPV4()]
@@ -308,24 +299,35 @@ public actor RuntimeService {
                 hostsEntries.append(
                     Hosts.Entry(
                         ipAddress: podInterfaces[0].ipv4Address.address.description,
-                        hostnames: [Self.hostname(for: containerConfig)],
+                        hostnames: [hostname],
                     ))
             }
             let hosts = Hosts(entries: hostsEntries)
+            // The pod's hostname and hosts file apply to every container in it, including
+            // containers that join with `--network container:<id>`.
+            let pod = try LinuxPod(id, vmm: vmm, vm: vmResources, logger: self.log) { podConfig in
+                // If the host doesn't support this, we'll throw on container creation.
+                podConfig.virtualization = containerConfig.virtualization
+                podConfig.interfaces = podInterfaces
+                podConfig.hostname = hostname
+                podConfig.hosts = hosts
+                podConfig.bootLog = BootLog.file(path: bundle.bootlog, append: true)
+                #if os(macOS)
+                // Lets containers joining with `--network container:<id>` be added to the running VM.
+                podConfig.extensions.append(VZVirtioFSHotplug())
+                #endif
+            }
             try await pod.addContainer(id, rootfs: rootfs) { czConfig in
                 try Self.configureContainer(czConfig: &czConfig, config: containerConfig, dynamicEnv: dynamicEnv, log: self.log)
                 czConfig.process.stdout = stdout
                 czConfig.process.stderr = stderr
                 czConfig.process.stdin = stdin
-                czConfig.hosts = hosts
             }
-            let container = PodContainer(pod: pod, id: id, ownsPod: true)
 
             let ctrInfo = ContainerInfo(
-                container: container,
+                container: PodContainer(pod: pod, id: id),
                 config: config,
                 attachments: attachments,
-                hosts: hosts,
                 bundle: bundle,
                 io: (in: stdin, out: stdout, err: stderr)
             )
@@ -337,7 +339,7 @@ public actor RuntimeService {
 
                 try await self.initializeWaiters(for: id)
                 try await self.monitor.registerProcess(id: config.id, onExit: self.onContainerExit)
-                if !container.interfaces.isEmpty {
+                if !podInterfaces.isEmpty {
                     try await self.startSocketForwarders(attachment: attachments[0], publishedPorts: config.publishedPorts)
                 }
                 await self.setState(.booted)
@@ -574,12 +576,9 @@ public actor RuntimeService {
 
         return try await self.lock.withLock { _ in
             switch await self.state {
-            case .paused:
+            case .running, .paused, .booted:
                 // Resume so the workload gets the stop signal.
-                try await self.getContainer().container.resume()
-                await self.setState(.running)
-                fallthrough
-            case .running, .booted:
+                try await self.resumeIfPaused()
                 await self.setState(.stopping)
 
                 let ctr = try await self.getContainer()
@@ -613,8 +612,7 @@ public actor RuntimeService {
     /// - Returns: An XPC message with no parameters.
     @Sendable
     public func pause(_ message: XPCMessage) async throws -> XPCMessage {
-        try self.refuseForGuest("pause")
-        try await transition(from: .running, to: .paused, "pause") { try await $0.pause() }
+        try await transition(from: .running, to: .paused) { try await $0.pause() }
         return message.reply()
     }
 
@@ -626,8 +624,7 @@ public actor RuntimeService {
     /// - Returns: An XPC message with no parameters.
     @Sendable
     public func resume(_ message: XPCMessage) async throws -> XPCMessage {
-        try self.refuseForGuest("resume")
-        try await transition(from: .paused, to: .running, "resume") { try await $0.resume() }
+        try await transition(from: .paused, to: .running) { try await $0.resume() }
         return message.reply()
     }
 
@@ -640,7 +637,11 @@ public actor RuntimeService {
     /// - Returns: An XPC message with no parameters.
     @Sendable
     public func setMemory(_ message: XPCMessage) async throws -> XPCMessage {
+        self.log.debug("enter", metadata: ["func": "\(#function)"])
+        defer { self.log.debug("exit", metadata: ["func": "\(#function)"]) }
+
         let bytes = message.uint64(key: RuntimeKeys.memoryInBytes.rawValue)
+        try ContainerConfiguration.Resources.validate(memoryInBytes: bytes)
         try await self.lock.withLock { [self] _ in
             guard await self.state == .running else {
                 throw ContainerizationError(.invalidState, message: "cannot set memory: container is not running")
@@ -648,10 +649,9 @@ public actor RuntimeService {
             let info = try await getContainer()
             let booted = info.config.resources.memoryInBytes
             guard bytes <= booted else {
-                throw ContainerizationError(.invalidArgument, message: "memory \(bytes) is above the \(booted) bytes the container started with")
+                throw ContainerizationError(.invalidArgument, message: "container started with \(booted) bytes of memory, it can't get more")
             }
-            try await info.container.setMemory(
-                bytes, from: await self.memoryLimit ?? booted, overhead: VMResources.guestMemoryOverhead)
+            try await info.container.setMemory(bytes, from: await self.memoryLimit ?? booted)
             await self.setMemoryLimit(bytes)
         }
         return message.reply()
@@ -664,19 +664,29 @@ public actor RuntimeService {
     private func transition(
         from: State,
         to: State,
-        _ verb: String,
+        function: String = #function,
         _ operation: @escaping @Sendable (PodContainer) async throws -> Void
     ) async throws {
-        self.log.debug("enter", metadata: ["func": "\(verb)"])
-        defer { self.log.debug("exit", metadata: ["func": "\(verb)"]) }
+        self.log.debug("enter", metadata: ["func": "\(function)"])
+        defer { self.log.debug("exit", metadata: ["func": "\(function)"]) }
 
         try await self.lock.withLock { [self] _ in
-            guard await self.state == from else {
-                throw ContainerizationError(.invalidState, message: "cannot \(verb): container is not \(from)")
+            let state = await self.state
+            guard state == from else {
+                throw ContainerizationError(.invalidState, message: "container is \(state), not \(from)")
             }
             try await operation(getContainer().container)
             await self.setState(to)
         }
+    }
+
+    /// Resumes a paused container so it can take signals. The caller holds `lock`.
+    private func resumeIfPaused() async throws {
+        guard state == .paused else {
+            return
+        }
+        try await getContainer().container.resume()
+        setState(.running)
     }
 
     /// Signal a process running in the virtual machine.
@@ -699,29 +709,22 @@ public actor RuntimeService {
             switch await self.state {
             case .running, .paused:
                 let ctr = try await getContainer()
-                var proc: LinuxProcess?
                 if id != ctr.container.id {
                     guard let processInfo = await self.processes[id] else {
                         throw ContainerizationError(.invalidState, message: "process \(id) does not exist")
                     }
 
-                    guard let process = processInfo.process else {
+                    guard let proc = processInfo.process else {
                         throw ContainerizationError(.invalidState, message: "process \(id) not started")
                     }
-                    proc = process
-                }
-
-                // A paused guest cannot take signals.
-                if await self.state == .paused {
-                    try await ctr.container.resume()
-                    await self.setState(.running)
-                }
-
-                if let proc {
+                    // A paused guest cannot take signals.
+                    try await resumeIfPaused()
                     try await proc.kill(signal)
-                } else {
-                    try await ctr.container.kill(signal)
+                    return
                 }
+
+                try await resumeIfPaused()
+                try await ctr.container.kill(signal)
             default:
                 throw ContainerizationError(
                     .invalidState,
@@ -1432,8 +1435,6 @@ public actor RuntimeService {
             czConfig.sockets.append(socketConfig)
         }
 
-        czConfig.hostname = Self.hostname(for: config)
-
         if let dns = config.dns {
             czConfig.dns = DNS(
                 nameservers: dns.nameservers, domain: dns.domain,
@@ -1444,19 +1445,14 @@ public actor RuntimeService {
     }
 
     /// The pod a container joining with `--network container:<id>` is added to, and the network
-    /// identity it shares.
+    /// it shares.
     struct PodContext: Sendable {
         let pod: LinuxPod
         let attachments: [Attachment]
-        let hostname: String
-        let hosts: Hosts?
         let dns: ContainerConfiguration.DNSConfiguration?
     }
 
     func podContext() throws -> PodContext {
-        guard self.host == nil else {
-            throw ContainerizationError(.invalidArgument, message: "container \(try self.getContainer().config.id) shares another container's network")
-        }
         switch self.state {
         case .booted, .running:
             break
@@ -1464,17 +1460,22 @@ public actor RuntimeService {
             throw ContainerizationError(.invalidState, message: "container must be running to share its network, got: \(self.state)")
         }
         let info = try self.getContainer()
-        return PodContext(
-            pod: info.container.pod,
-            attachments: info.attachments,
-            hostname: Self.hostname(for: info.config),
-            hosts: info.hosts,
-            dns: info.config.dns
-        )
+        return PodContext(pod: info.container.pod, attachments: info.attachments, dns: info.config.dns)
+    }
+
+    /// Adds a guest container to this service's pod, holding `lock` so the pod can't stop meanwhile.
+    func addGuest(
+        _ id: String,
+        rootfs: Containerization.Mount,
+        configuration: @escaping @Sendable (inout LinuxPod.ContainerConfiguration) throws -> Void
+    ) async throws {
+        try await self.lock.withLock { [self] _ in
+            try await self.podContext().pod.addContainer(id, rootfs: rootfs, configuration: configuration)
+        }
     }
 
     /// Adds this service's container to the host container's pod. Its network, hostname and hosts
-    /// file are the host container's.
+    /// file are the pod's.
     private func bootstrapGuest(
         host: RuntimeService,
         bundle: ContainerResource.Bundle,
@@ -1484,27 +1485,35 @@ public actor RuntimeService {
     ) async throws {
         let context = try await host.podContext()
         var config = config
-        config.dns = config.dns.map { dns in
-            dns.nameservers.isEmpty ? (context.dns ?? dns) : dns
+        if let dns = config.dns, dns.nameservers.isEmpty {
+            config.dns = ContainerConfiguration.DNSConfiguration(
+                nameservers: context.dns?.nameservers ?? self.getDefaultNameservers(from: context.attachments),
+                domain: dns.domain,
+                searchDomains: dns.searchDomains,
+                options: dns.options
+            )
         }
         let (stdin, stdout, stderr) = try Self.initProcessIO(message: message, bundle: bundle, config: config)
 
         let id = config.id
-        let containerConfig = config
-        try await context.pod.addContainer(id, rootfs: try bundle.containerRootfs.asMount) { czConfig in
-            try Self.configureContainer(czConfig: &czConfig, config: containerConfig, dynamicEnv: dynamicEnv, log: self.log)
-            czConfig.process.stdout = stdout
-            czConfig.process.stderr = stderr
-            czConfig.process.stdin = stdin
-            czConfig.hostname = context.hostname
-            czConfig.hosts = context.hosts
+        do {
+            try await host.addGuest(id, rootfs: try bundle.containerRootfs.asMount) { [config] czConfig in
+                try Self.configureContainer(czConfig: &czConfig, config: config, dynamicEnv: dynamicEnv, log: self.log)
+                czConfig.process.stdout = stdout
+                czConfig.process.stderr = stderr
+                czConfig.process.stdin = stdin
+            }
+        } catch {
+            try? stdin?.close()
+            try? stdout.close()
+            try? stderr?.close()
+            throw error
         }
 
         let ctrInfo = ContainerInfo(
-            container: PodContainer(pod: context.pod, id: id, ownsPod: false),
+            container: PodContainer(pod: context.pod, id: id),
             config: config,
             attachments: context.attachments,
-            hosts: context.hosts,
             bundle: bundle,
             io: (in: stdin, out: stdout, err: stderr)
         )
@@ -1517,15 +1526,6 @@ public actor RuntimeService {
             try? await self.cleanUpContainer(containerInfo: ctrInfo)
             self.setState(.stopped)
             throw error
-        }
-    }
-
-    private func refuseForGuest(_ operation: String) throws {
-        guard self.host == nil else {
-            throw ContainerizationError(
-                .unsupported,
-                message: "cannot \(operation) a container that shares another container's network: it would \(operation) that container too"
-            )
         }
     }
 
@@ -1980,7 +1980,6 @@ extension RuntimeService {
 
     private func setContainer(_ info: ContainerInfo) {
         self.container = info
-        self.memoryLimit = nil
     }
 
     private func setNetworkSessions(_ sessions: [XPCClientSession]) {
@@ -2005,7 +2004,6 @@ extension RuntimeService {
         let container: PodContainer
         let config: ContainerConfiguration
         let attachments: [Attachment]
-        let hosts: Hosts?
         let bundle: ContainerResource.Bundle
         let io: (in: FileHandle?, out: MultiWriter?, err: MultiWriter?)
     }
@@ -2018,7 +2016,7 @@ extension RuntimeService {
         case booted
         /// startProcess on the init process will transition .booted to .running.
         case running
-        /// pause() moves .running to .paused; resume() and kill() move it back.
+        /// pause() moves .running to .paused; resume(), kill() and stop() move it back.
         case paused
         /// At the beginning of stop() .running or .paused will be transitioned to .stopping.
         case stopping

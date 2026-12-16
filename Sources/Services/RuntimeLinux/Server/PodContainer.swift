@@ -23,10 +23,9 @@ import Foundation
 struct PodContainer: Sendable {
     let pod: LinuxPod
     let id: String
-    /// Whether this container owns the pod: stopping it stops the pod and its VM.
-    let ownsPod: Bool
 
-    var interfaces: [any Interface] { pod.interfaces }
+    /// Whether this container owns the pod: stopping it stops the pod and its VM.
+    var ownsPod: Bool { id == pod.id }
 
     func start() async throws { try await pod.startContainer(id) }
 
@@ -61,29 +60,64 @@ struct PodContainer: Sendable {
 
     func dialVsock(port: UInt32) async throws -> FileHandle { try await pod.dialVsock(port: port) }
 
-    /// Pauses the whole VM, so every container in the pod.
-    func pause() async throws { try await pod.pause() }
+    /// Pauses the whole VM, so every container in the pod. Only the pod's owner can.
+    func pause() async throws {
+        try requireOwner("pause")
+        try await pod.pause()
+    }
 
-    func resume() async throws { try await pod.resume() }
+    func resume() async throws {
+        try requireOwner("resume")
+        try await pod.resume()
+    }
 
-    /// Stops the container. The pod's owner stops the whole pod and its VM.
-    /// Set the container's memory limit. The pod owner also asks the VM to keep
-    /// only that much plus `overhead`; the guest hands memory back under pressure.
-    func setMemory(_ bytes: UInt64, from current: UInt64, overhead: UInt64) async throws {
-        let limit = { try await pod.setContainerMemoryLimit(id, bytes: bytes) }
-        guard ownsPod else { return try await limit() }
-        // Lower the limit before taking memory away, raise it after giving memory back.
-        if bytes < current { try await limit() }
+    private func requireOwner(_ operation: String) throws {
+        guard ownsPod else {
+            throw ContainerizationError(
+                .unsupported,
+                message: "cannot \(operation) a container that shares another container's network: it would \(operation) that container too"
+            )
+        }
+    }
+
+    /// Set the container's memory limit, changed from `current`. The pod owner also asks the VM's
+    /// balloon to keep only that much plus the guest overhead.
+    func setMemory(_ bytes: UInt64, from current: UInt64) async throws {
+        guard ownsPod else {
+            return try await pod.setContainerMemoryLimit(id, bytes: bytes)
+        }
+        // Lower the limit before taking memory away, raise it after giving memory back,
+        // and undo the first step if the second fails.
+        if bytes < current {
+            try await pod.setContainerMemoryLimit(id, bytes: bytes)
+            do {
+                try await setBalloonTarget(for: bytes)
+            } catch {
+                try? await pod.setContainerMemoryLimit(id, bytes: current)
+                throw error
+            }
+        } else {
+            try await setBalloonTarget(for: bytes)
+            do {
+                try await pod.setContainerMemoryLimit(id, bytes: bytes)
+            } catch {
+                try? await setBalloonTarget(for: current)
+                throw error
+            }
+        }
+    }
+
+    private func setBalloonTarget(for limit: UInt64) async throws {
         let mib: UInt64 = 1 << 20
-        let target = (min(bytes + overhead, pod.memoryInBytes) + mib - 1) & ~(mib - 1)
+        let target = (limit + VMResources.guestMemoryOverhead + mib - 1) & ~(mib - 1)
         try await pod.withVirtualMachineInstance { vm in
             // Only VZ VMs have a memory balloon.
             guard let vm = vm as? VZVirtualMachineInstance else { return }
             try await vm.setTargetVirtualMachineMemory(size: target)
         }
-        if bytes >= current { try await limit() }
     }
 
+    /// Stops the container. The pod's owner stops the whole pod and its VM.
     func stop() async throws {
         if ownsPod {
             try await pod.stop()

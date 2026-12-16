@@ -221,16 +221,14 @@ public struct Utility {
         config.virtualization = management.virtualization
 
         // Parse network specifications with properties
-        let containerNetworks = management.networks.filter { $0.hasPrefix(Self.containerNetworkPrefix) }
-        let parsedNetworks = try management.networks.filter { !$0.hasPrefix(Self.containerNetworkPrefix) }.map { try Parser.network($0) }
-        if let containerNetwork = containerNetworks.first {
+        if let containerNetwork = management.networks.first(where: { $0.hasPrefix(Self.containerNetworkPrefix) }) {
             guard management.networks.count == 1 else {
                 throw ContainerizationError(
                     .unsupported, message: "no other networks may be used along with network \(Self.containerNetworkPrefix)<id>")
             }
             let podID = String(containerNetwork.dropFirst(Self.containerNetworkPrefix.count))
-            guard !podID.isEmpty else {
-                throw ContainerizationError(.invalidArgument, message: "network \(containerNetwork) names no container")
+            guard !podID.isEmpty, !podID.contains(",") else {
+                throw ContainerizationError(.invalidArgument, message: "network \(containerNetwork) must name just a container, with no options")
             }
             config.networkContainer = podID
             config.networks = []
@@ -240,6 +238,7 @@ public struct Utility {
             }
             config.networks = []
         } else {
+            let parsedNetworks = try management.networks.map { try Parser.network($0) }
             let networkClient = NetworkClient()
             let builtinNetworkId = try await networkClient.builtin?.id
             config.networks = try getAttachmentConfigurations(

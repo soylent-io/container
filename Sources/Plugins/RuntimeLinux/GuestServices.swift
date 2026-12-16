@@ -29,12 +29,7 @@ actor GuestServices {
     private let interfaceStrategies: [NetworkInterfaceKey: InterfaceStrategy]
     private let eventLoopGroup: any EventLoopGroup
     private let log: Logger
-    private var guests: [String: Guest] = [:]
-
-    private struct Guest {
-        let service: RuntimeService
-        nonisolated(unsafe) let connection: xpc_connection_t
-    }
+    private var guests: [String: RuntimeService] = [:]
 
     init(host: RuntimeService, interfaceStrategies: [NetworkInterfaceKey: InterfaceStrategy], eventLoopGroup: any EventLoopGroup, log: Logger) {
         self.host = host
@@ -51,10 +46,16 @@ actor GuestServices {
             throw ContainerizationError(.invalidArgument, message: "guest endpoint request needs an id and a bundle")
         }
 
-        let guest: Guest
-        if let existing = guests[id], await !existing.service.isShuttingDown {
-            guest = existing
-        } else {
+        if let existing = guests[id] {
+            let finished = await existing.isFinished
+            // Another request may have replaced the entry while this one waited.
+            if let current = guests[id], current !== existing || !finished {
+                return try await current.createEndpoint(message)
+            }
+        }
+
+        let guest: RuntimeService
+        do {
             var guestLog = log
             guestLog[metadataKey: "guest"] = "\(id)"
             nonisolated(unsafe) let connection = xpc_connection_create(nil, nil)
@@ -74,12 +75,9 @@ actor GuestServices {
                     guestLog.error("guest XPC server failed", metadata: ["error": "\(error)"])
                 }
             }
-            guest = Guest(service: service, connection: connection)
+            guest = service
             guests[id] = guest
         }
-
-        let reply = message.reply()
-        reply.set(key: RuntimeKeys.runtimeServiceEndpoint.rawValue, value: xpc_endpoint_create(guest.connection))
-        return reply
+        return try await guest.createEndpoint(message)
     }
 }
