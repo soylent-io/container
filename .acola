@@ -1,2 +1,4 @@
-# acola: directories that stay on the build host.
-output_dirs = ["cluster-shim/.build"]
+# acola: .build stays on the build host; test bundles, resource bundles and executables come back.
+output_dirs = [".build", "cluster-shim/.build"]
+pull_files = [".build/debug", ".build/release", ".build/*/{debug,release}/*.xctest", ".build/*/{debug,release}/*.bundle",
+              { pattern = ".build/*/{debug,release}/*", kind = "executable" }]
