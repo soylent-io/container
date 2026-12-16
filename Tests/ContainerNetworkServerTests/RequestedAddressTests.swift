@@ -76,7 +76,7 @@ struct RequestedAddressTests {
 
     @Test func unusableAddressesAreRejected() async throws {
         let service = try await service()
-        for address in ["192.168.71.5", "192.168.70.0", "192.168.70.1", "192.168.70.255"] {
+        for address in ["192.168.71.5", "192.168.70.0", "192.168.70.1", "192.168.70.254", "192.168.70.255"] {
             await expectError(.invalidArgument) { _ = try await self.allocate(service, "a", ipv4: address) }
         }
         for address in ["fd00:71::5", "fd00:70::", "fd00:70::1", "fd00:70::ffff:ffff:ffff:ffff"] {
