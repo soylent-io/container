@@ -26,8 +26,8 @@ struct ContainerLocksTests {
         private(set) var granted: [Int] = []
         private(set) var overlaps = 0
 
-        func request(_ id: String?, after: Set<ContainerLocks.Ticket> = []) -> ContainerLocks.Ticket {
-            locks.request(id, after: after)
+        func request(_ ids: Set<String>, after: Set<ContainerLocks.Ticket> = []) -> ContainerLocks.Ticket {
+            locks.request(ids, after: after)
         }
 
         func wait(_ ticket: ContainerLocks.Ticket, number: Int = 0) async {
@@ -39,14 +39,18 @@ struct ContainerLocksTests {
             locks.release(ticket)
         }
 
-        func run(_ number: Int, id: String) async {
-            let ticket = locks.request(id)
+        func run(_ number: Int, ids: Set<String>) async {
+            let ticket = locks.request(ids)
             await wait(ticket, number: number)
-            overlaps += holders[id] == nil ? 0 : 1
-            holders[id] = number
+            for id in ids {
+                overlaps += holders[id] == nil ? 0 : 1
+                holders[id] = number
+            }
             await Task.yield()
-            overlaps += holders[id] == number ? 0 : 1
-            holders[id] = nil
+            for id in ids {
+                overlaps += holders[id] == number ? 0 : 1
+                holders[id] = nil
+            }
             locks.release(ticket)
         }
     }
@@ -54,17 +58,18 @@ struct ContainerLocksTests {
     @Test(.timeLimit(.minutes(1)))
     func grantsInOrderPerContainer() async {
         let harness = Harness()
-        let first = await harness.request("a")
-        let second = await harness.request("a")
-        let third = await harness.request("a")
-        let other = await harness.request("b")
+        let first = await harness.request(["a", "shared"])
+        let second = await harness.request(["b", "shared"])
+        let third = await harness.request(["b"])
+        let other = await harness.request(["c"])
 
-        // Neither waits for a held lock.
+        // Neither waits for the held locks.
         await harness.wait(first, number: 1)
         await harness.wait(other, number: 4)
 
-        async let thirdGranted: Void = harness.wait(third, number: 3)
+        // `b` is free, but an earlier request waits for it.
         async let secondGranted: Void = harness.wait(second, number: 2)
+        async let thirdGranted: Void = harness.wait(third, number: 3)
         try? await Task.sleep(for: .milliseconds(50))
         #expect(await harness.granted == [1, 4])
 
@@ -79,10 +84,10 @@ struct ContainerLocksTests {
     @Test(.timeLimit(.minutes(1)))
     func waitsForPredecessors() async {
         let harness = Harness()
-        let first = await harness.request("a")
-        _ = await harness.request("b")
+        let first = await harness.request(["a"])
+        _ = await harness.request(["b"])
 
-        let ticket = await harness.request(nil, after: [first])
+        let ticket = await harness.request([], after: [first])
         async let granted: Void = harness.wait(ticket, number: 1)
         try? await Task.sleep(for: .milliseconds(50))
         #expect(await harness.granted == [])
@@ -90,7 +95,7 @@ struct ContainerLocksTests {
         await granted
 
         // One released before the request isn't waited for.
-        await harness.wait(harness.request(nil, after: [first]))
+        await harness.wait(harness.request([], after: [first]))
     }
 
     @Test(.timeLimit(.minutes(1)))
@@ -99,8 +104,8 @@ struct ContainerLocksTests {
         let names = ["a", "b", "c", "d", "e"]
         await withTaskGroup(of: Void.self) { group in
             for number in 1...500 {
-                let id = names[number % names.count]
-                group.addTask { await harness.run(number, id: id) }
+                let ids = Set((0..<Int.random(in: 1...3)).compactMap { _ in names.randomElement() })
+                group.addTask { await harness.run(number, ids: ids) }
             }
         }
         #expect(await harness.granted.count == 500)

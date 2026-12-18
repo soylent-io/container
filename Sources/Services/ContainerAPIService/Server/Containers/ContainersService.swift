@@ -127,7 +127,7 @@ public actor ContainersService {
         self.runtimeHelpers = runtimeHelpers
         self.runtimePlugins = pluginLoader.findPlugins().filter { $0.hasType(.runtime) }
         let (containers, ended) = try await Self.loadAtBoot(
-            root: containerRoot, runtimePlugins: runtimePlugins, helpers: remainingHelpers,
+            root: containerRoot, runtimePlugins: runtimePlugins, dnsDomain: containerSystemConfig.dns.domain, helpers: remainingHelpers,
             reconnector: RuntimeReconnector(helpers: runtimeHelpers, timeout: reconnectTimeout, log: log), log: log)
         self.containers = containers
         self.earlierRuns = ended.mapValues { status in Task { status } }
@@ -149,16 +149,17 @@ public actor ContainersService {
         self.networkPlugin = lookup
     }
 
-    /// Runs `body` holding the lock of container `id`. `isTeardown` marks an operation that may free what the
-    /// container holds: see `waitForTeardowns`.
+    /// Runs `body` holding the lock of container `id`, and of `other`. `isTeardown` marks an operation that may
+    /// free what the container holds: see `waitForTeardowns`.
     private func withContainerLock<T: Sendable>(
         _ id: String,
+        and other: String? = nil,
         isTeardown: Bool = false,
         logMetadata: Logger.Metadata,
         _ body: @Sendable @escaping (ContainerLocks.Ticket) async throws -> T
     ) async rethrows -> T {
         log.debug("acquiring container lock", metadata: logMetadata)
-        let ticket = self.containerLocks.request(id)
+        let ticket = self.containerLocks.request(Set([id, other].compactMap { $0 }))
         if isTeardown {
             self.teardowns[ticket] = id
         }
@@ -176,17 +177,18 @@ public actor ContainersService {
         await withCheckedContinuation { self.containerLocks.wait(for: ticket, $0) }
     }
 
-    /// Runs `body` holding the lock of container `id` and `lock`, to add to what containers hold.
+    /// Runs `body` holding the locks of container `id` and of `other`, and `lock`, to add to what containers hold.
     ///
     /// A container being torn down keeps its ID, names, networks and volumes until it's gone. If one of
     /// them is taken, `body` runs again after the teardowns that were requested before this call.
     private func withReservation(
         _ id: String,
+        and other: String? = nil,
         logMetadata: Logger.Metadata,
         _ body: @Sendable @escaping (ContainerLocks.Ticket) async throws -> Void
     ) async throws {
         func attempt() async throws {
-            try await self.withContainerLock(id, logMetadata: logMetadata) { context in
+            try await self.withContainerLock(id, and: other, logMetadata: logMetadata) { context in
                 try await self.lock.withLock(logMetadata: logMetadata) { _ in try await body(context) }
             }
         }
@@ -207,13 +209,13 @@ public actor ContainersService {
 
     /// Waits for `teardowns`, so that what they free counts as free.
     private func waitForTeardowns(_ teardowns: Set<ContainerLocks.Ticket>) async {
-        let ticket = self.containerLocks.request(nil, after: teardowns)
+        let ticket = self.containerLocks.request([], after: teardowns)
         await self.wait(for: ticket)
         self.containerLocks.release(ticket)
     }
 
     static func loadAtBoot(
-        root: URL, runtimePlugins: [Plugin], helpers: [RuntimeHelper], reconnector: RuntimeReconnector, log: Logger
+        root: URL, runtimePlugins: [Plugin], dnsDomain: String?, helpers: [RuntimeHelper], reconnector: RuntimeReconnector, log: Logger
     ) async throws -> (containers: [String: ContainerState], ended: [String: ExitStatus]) {
         var directories = try FileManager.default.contentsOfDirectory(
             at: root,
@@ -223,15 +225,27 @@ public actor ContainersService {
             $0.isDirectory
         }
 
-        let bundles = directories.map { dir in (dir, Result { try Self.getContainerConfiguration(at: dir) }) }
+        var bundles = directories.map { dir in StoredBundle(path: dir, loaded: Result { try Self.getContainerConfiguration(at: dir) }) }
+        Self.finishInterruptedRenames(&bundles, root: root, dnsDomain: dnsDomain, log: log)
 
         // Before any bundle is deleted: a VM may run from it.
-        let outcomes = await reconnector.reconnect(to: helpers, containers: bundles.compactMap { try? $0.1.get().0 })
+        let outcomes = await reconnector.reconnect(
+            to: helpers,
+            containers: bundles.compactMap { bundle in
+                guard let (config, _) = try? bundle.loaded.get(), config.id == bundle.path.lastPathComponent else { return nil }
+                return config
+            })
 
         var results = [String: ContainerState]()
-        for (dir, loaded) in bundles {
+        for bundle in bundles {
+            let dir = bundle.path
             do {
-                let (config, options) = try loaded.get()
+                let (config, options) = try bundle.loaded.get()
+                // Keep a bundle whose interrupted rename failed to finish for a later boot or for repair:
+                // the catch below would delete it.
+                guard config.id == dir.lastPathComponent else {
+                    continue
+                }
 
                 guard let plugin = runtimePlugins.first(where: { $0.name == config.runtimeHandler }) else {
                     throw ContainerizationError(
@@ -449,11 +463,7 @@ public actor ContainersService {
                 )
             }
 
-            var existingNetworks = [AttachmentConfiguration]()
-            for container in await self.containers.values {
-                existingNetworks.append(contentsOf: container.snapshot.configuration.networks)
-            }
-            try AttachmentNameValidator.validate(networks: configuration.networks, existing: existingNetworks)
+            try AttachmentNameValidator.validate(networks: configuration.networks, existing: await self.attachments(excluding: configuration.id))
 
             guard self.runtimePlugins.first(where: { $0.name == configuration.runtimeHandler }) != nil else {
                 throw ContainerizationError(
@@ -464,6 +474,11 @@ public actor ContainersService {
 
             try ContainerConfiguration.Resources.validate(memoryInBytes: configuration.resources.memoryInBytes)
 
+            // A bundle whose interrupted rename failed to finish at boot is kept on disk but not listed.
+            // Other leftovers, such as a bundle whose delete failed, are overwritten.
+            if let (stored, _) = try? Self.getContainerConfiguration(at: path), stored.id != configuration.id {
+                throw ContainerizationError(.exists, message: "container bundle already exists: \(configuration.id)")
+            }
             let systemPlatform = kernel.platform
 
             // Fetch init image (custom or default)
@@ -1048,6 +1063,145 @@ public actor ContainersService {
         }
     }
 
+    /// Rename a stopped container.
+    public func rename(id: String, newId: String) async throws {
+        log.debug(
+            "ContainersService: enter",
+            metadata: [
+                "func": "\(#function)",
+                "id": "\(id)",
+                "newId": "\(newId)",
+            ]
+        )
+        defer {
+            log.debug(
+                "ContainersService: exit",
+                metadata: [
+                    "func": "\(#function)",
+                    "id": "\(id)",
+                    "newId": "\(newId)",
+                ]
+            )
+        }
+
+        try await self.withReservation(id, and: newId, logMetadata: ["acquirer": "\(#function)", "id": "\(id)"]) { context in
+            let state = try await self.getContainerState(id: id, context: context)
+            // A bootstrapped container has a runtime client but stays stopped until its init process starts.
+            guard state.snapshot.status == .stopped, state.client == nil else {
+                throw ContainerizationError(.invalidState, message: "container \(id) must be stopped to be renamed")
+            }
+            if let plugin = state.snapshot.configuration.labels[ResourceLabelKeys.plugin] {
+                throw ContainerizationError(.invalidArgument, message: "container \(id) is managed by plugin \(plugin) and can not be renamed")
+            }
+            guard await self.containers[newId] == nil else {
+                throw ContainerizationError(.exists, message: "container already exists: \(newId)")
+            }
+
+            let previous = state.snapshot.configuration
+            let config = previous.renamed(to: newId, dnsDomain: self.containerSystemConfig.dns.domain)
+            try AttachmentNameValidator.validate(networks: config.networks, existing: await self.attachments(excluding: id))
+
+            let path = try self.containerBundlePath(id: id)
+            let newPath = try self.containerBundlePath(id: newId)
+            func logFailedRollback(_ error: any Error) {
+                self.log.error(
+                    "failed to roll back container rename",
+                    metadata: [
+                        "id": "\(id)",
+                        "newId": "\(newId)",
+                        "error": "\(error)",
+                    ])
+            }
+
+            try FileManager.default.moveItem(at: path, to: newPath)
+            do {
+                try Self.relocateBundle(at: newPath, from: path, configuration: config)
+            } catch {
+                do {
+                    try FileManager.default.moveItem(at: newPath, to: path)
+                } catch let rollbackError {
+                    // The bundle stays under the new ID, where the next boot finishes the rename if this can't.
+                    try? Self.relocateBundle(at: newPath, from: path, configuration: config)
+                    await self.commitRename(state, configuration: config, context: context)
+                    logFailedRollback(rollbackError)
+                    throw error
+                }
+                do {
+                    try Self.relocateBundle(at: path, from: newPath, configuration: previous)
+                } catch let rollbackError {
+                    logFailedRollback(rollbackError)
+                }
+                throw error
+            }
+
+            await self.commitRename(state, configuration: config, context: context)
+        }
+    }
+
+    /// Moves the state of a renamed container to the ID of `configuration`.
+    private func commitRename(_ state: ContainerState, configuration: ContainerConfiguration, context: ContainerLocks.Ticket) async {
+        var state = state
+        let id = state.snapshot.id
+        state.snapshot.configuration = configuration
+        self.forgetEarlierRun(of: configuration.id)
+        await self.setContainerState(id, nil, context: context)
+        await self.setContainerState(configuration.id, state, context: context)
+    }
+
+    /// A bundle directory read at boot, and what was loaded from it.
+    private struct StoredBundle {
+        let path: URL
+        var loaded: Result<(ContainerConfiguration, ContainerCreateOptions?), any Error>
+    }
+
+    /// Finishes renames that were interrupted. A rename moves the bundle first and writes the ID last, so
+    /// these are the bundles whose ID differs from their directory name. `bundles` is updated with what was
+    /// written; a failure leaves the rename for the next boot.
+    private static func finishInterruptedRenames(_ bundles: inout [StoredBundle], root: URL, dnsDomain: String?, log: Logger) {
+        for index in bundles.indices {
+            let dir = bundles[index].path
+            let newId = dir.lastPathComponent
+            guard case .success(let (config, options)) = bundles[index].loaded, config.id != newId else {
+                continue
+            }
+            log.warning(
+                "finishing interrupted rename",
+                metadata: [
+                    "id": "\(config.id)",
+                    "newId": "\(newId)",
+                ])
+            do {
+                let renamed = config.renamed(to: newId, dnsDomain: dnsDomain)
+                try Self.relocateBundle(at: dir, from: root.appendingPathComponent(config.id), configuration: renamed)
+                bundles[index].loaded = .success((renamed, options))
+            } catch {
+                log.error(
+                    "failed to finish interrupted rename",
+                    metadata: [
+                        "path": "\(dir.path)",
+                        "error": "\(error)",
+                    ])
+            }
+        }
+    }
+
+    /// Updates a bundle moved to `path` from `previousPath` and stores `configuration` in it.
+    ///
+    /// The runtime configuration is written first and the bundle configuration last. The ID is read from
+    /// the bundle configuration when there is one, so until it is written the bundle keeps its old ID and
+    /// `loadAtBoot` finishes the rename.
+    static func relocateBundle(at path: URL, from previousPath: URL, configuration: ContainerConfiguration) throws {
+        // A bundle without a runtime configuration has nothing to update there. Any other failure to read it undoes the rename.
+        let runtimeConfigurationPath = path.appendingPathComponent(RuntimeConfiguration.runtimeConfigurationFilename).path
+        if FileManager.default.fileExists(atPath: runtimeConfigurationPath) {
+            var runtimeConfig = try RuntimeConfiguration.readRuntimeConfiguration(from: path)
+            runtimeConfig.path = path
+            runtimeConfig.containerConfiguration = configuration
+            try runtimeConfig.replaceRuntimeConfiguration()
+        }
+        try ContainerResource.Bundle(path: path).relocate(from: previousPath, configuration: configuration)
+    }
+
     public func containerDiskUsage(id: String) async throws -> UInt64 {
         log.debug(
             "ContainersService: enter",
@@ -1342,8 +1496,13 @@ public actor ContainersService {
         return fs
     }
 
-    private func setContainerState(_ id: String, _ state: ContainerState, context: ContainerLocks.Ticket) async {
+    private func setContainerState(_ id: String, _ state: ContainerState?, context: ContainerLocks.Ticket) async {
         self.containers[id] = state
+    }
+
+    /// The network attachments of every container but `id`.
+    private func attachments(excluding id: String) -> [AttachmentConfiguration] {
+        self.containers.filter { $0.key != id }.values.flatMap { $0.snapshot.configuration.networks }
     }
 
     private func getContainerState(id: String, context: ContainerLocks.Ticket) throws -> ContainerState {

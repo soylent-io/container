@@ -506,6 +506,25 @@ container inspect [--debug] <container-ids> ...
 
 No options.
 
+### `container rename`
+
+Renames a stopped container. A default hostname derived from the old ID, and the aliases below it, follow the new ID.
+
+**Usage**
+
+```bash
+container rename [--debug] <container-id> <new-container-id>
+```
+
+**Arguments**
+
+*   `<container-id>`: Container ID
+*   `<new-container-id>`: New container ID
+
+**Options**
+
+No options.
+
 ### `container stats`
 
 Displays real-time resource usage statistics for containers. Shows CPU percentage, memory usage, network I/O, block I/O, and process count. By default, continuously updates statistics in an interactive display (like `top`). Use `--no-stream` for a single snapshot.

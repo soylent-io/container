@@ -277,6 +277,21 @@ public struct ContainersHarness: Sendable {
     }
 
     @Sendable
+    public func rename(_ message: XPCMessage) async throws -> XPCMessage {
+        guard let id = message.string(key: .id) else {
+            throw ContainerizationError(.invalidArgument, message: "id cannot be empty")
+        }
+        guard let newId = message.string(key: .newId) else {
+            throw ContainerizationError(.invalidArgument, message: "new id cannot be empty")
+        }
+        guard ManagedContainer.nameValid(newId) else {
+            throw ContainerizationError(.invalidArgument, message: "container ID \(newId) is not a valid container ID")
+        }
+        try await service.rename(id: id, newId: newId)
+        return message.reply()
+    }
+
+    @Sendable
     public func diskUsage(_ message: XPCMessage) async throws -> XPCMessage {
         guard let containerId = message.string(key: .id) else {
             throw ContainerizationError(.invalidArgument, message: "id cannot be empty")
