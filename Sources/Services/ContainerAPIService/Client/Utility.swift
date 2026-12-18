@@ -298,18 +298,9 @@ public struct Utility {
             }
         }
 
-        // make an FQDN for the first interface
-        let fqdn: String?
-        if !containerId.contains(".") {
-            // add default domain if it exists, and container ID is unqualified
-            if let dnsDomain {
-                fqdn = "\(containerId).\(dnsDomain)."
-            } else {
-                fqdn = nil
-            }
-        } else {
-            // use container ID directly if fully qualified
-            fqdn = "\(containerId)."
+        // The first interface gets a fully qualified name if there is one, the rest just the container ID.
+        func hostname(primary: Bool) -> String {
+            AttachmentOptions.defaultHostname(containerId: containerId, primary: primary, dnsDomain: dnsDomain)
         }
 
         guard networks.isEmpty else {
@@ -323,20 +314,13 @@ public struct Utility {
                 }
             }
 
-            // attach the first network using the fqdn, and the rest using just the container ID
             return try networks.enumerated().map { item in
                 let macAddress = try item.element.macAddress.map { try MACAddress($0) }
                 let mtu = item.element.mtu ?? 1280
                 let aliases = try qualifyAliases(item.element.aliases, dnsDomain: dnsDomain)
-                guard item.offset == 0 else {
-                    return AttachmentConfiguration(
-                        network: item.element.name,
-                        options: AttachmentOptions(hostname: containerId, macAddress: macAddress, mtu: mtu, aliases: aliases)
-                    )
-                }
                 return AttachmentConfiguration(
                     network: item.element.name,
-                    options: AttachmentOptions(hostname: fqdn ?? containerId, macAddress: macAddress, mtu: mtu, aliases: aliases)
+                    options: AttachmentOptions(hostname: hostname(primary: item.offset == 0), macAddress: macAddress, mtu: mtu, aliases: aliases)
                 )
             }
         }
@@ -345,7 +329,7 @@ public struct Utility {
         guard let builtinNetworkId else {
             throw ContainerizationError(.invalidState, message: "builtin network is not present")
         }
-        return [AttachmentConfiguration(network: builtinNetworkId, options: AttachmentOptions(hostname: fqdn ?? containerId, macAddress: nil, mtu: 1280))]
+        return [AttachmentConfiguration(network: builtinNetworkId, options: AttachmentOptions(hostname: hostname(primary: true), macAddress: nil, mtu: 1280))]
     }
 
     /// Appends the default DNS domain to the aliases that have no domain of their own.
