@@ -151,11 +151,7 @@ public struct ContainerClient: Sendable {
             try await xpcClient.send(request)
             return ClientProcessImpl(containerId: id, xpcClient: xpcClient)
         } catch {
-            throw ContainerizationError(
-                .internalError,
-                message: "failed to bootstrap container",
-                cause: error
-            )
+            throw ContainerizationError(wrapping: error, message: "failed to bootstrap container")
         }
     }
 
