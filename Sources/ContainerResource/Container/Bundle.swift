@@ -160,18 +160,57 @@ extension Bundle {
         try setContainerRootFs(fs: cloned)
     }
 
+    /// Updates the bundle after it was moved to `path` from `previousPath`, and stores `configuration`.
+    ///
+    /// The kernel and root filesystem records hold absolute paths to files inside the bundle. Paths
+    /// outside `previousPath` are kept. Records that don't exist are skipped. The configuration is
+    /// written last, and every file is replaced atomically.
+    public func relocate(from previousPath: URL, configuration: ContainerConfiguration) throws {
+        let old = previousPath.standardizedFileURL.path
+        let new = self.path.standardizedFileURL.path
+        func rebase(_ p: inout String) -> Bool {
+            guard p == old || p.hasPrefix(old + "/") else {
+                return false
+            }
+            p = new + p.dropFirst(old.count)
+            return true
+        }
+        /// Loads the record in `filename`, if there is one, and writes it back if `change` changed it.
+        func update<T: Codable>(_ filename: String, _ change: (inout T) -> Bool) throws {
+            guard FileManager.default.fileExists(atPath: filePath(for: filename).path(percentEncoded: false)) else {
+                return
+            }
+            var value: T = try load(filename: filename)
+            if change(&value) {
+                try write(filename: filename, value: value, options: .atomic)
+            }
+        }
+
+        try update(Self.kernelFilename) { (k: inout Kernel) in
+            var p = k.path.standardizedFileURL.path
+            guard rebase(&p) else { return false }
+            k.path = URL(fileURLWithPath: p)
+            return true
+        }
+        try update(Self.containerRootFsFilename) { (fs: inout Filesystem) in rebase(&fs.source) }
+        try update(Self.containerConfigFilename) { (c: inout ContainerConfiguration) in
+            c = configuration
+            return true
+        }
+    }
+
     /// Delete the bundle and all of the resources contained inside.
     public func delete() throws {
         try FileManager.default.removeItem(at: self.path)
     }
 
-    public func write(filename: String, value: Encodable) throws {
-        try Self.write(self.path.appendingPathComponent(filename), value: value)
+    public func write(filename: String, value: Encodable, options: Data.WritingOptions = []) throws {
+        try Self.write(self.path.appendingPathComponent(filename), value: value, options: options)
     }
 
-    private static func write(_ path: URL, value: Encodable) throws {
+    private static func write(_ path: URL, value: Encodable, options: Data.WritingOptions = []) throws {
         let data = try JSONEncoder().encode(value)
-        try data.write(to: path)
+        try data.write(to: path, options: options)
     }
 
     public func load<T>(filename: String) throws -> T where T: Decodable {

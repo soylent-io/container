@@ -22,14 +22,14 @@ import Foundation
 import SystemPackage
 
 public struct RuntimeConfiguration: Codable, Sendable {
-    static let runtimeConfigurationFilename = "runtime-configuration.json"
+    public static let runtimeConfigurationFilename = "runtime-configuration.json"
 
-    public let path: URL
+    public var path: URL
     // TODO: Remove runtime-specific fields (initialFilesystem, kernel, containerRootFilesystem).
     // These should be encoded into the opaque `runtimeData` field by the CLI.
     public let initialFilesystem: Filesystem
     public let kernel: Kernel
-    public let containerConfiguration: ContainerConfiguration?
+    public var containerConfiguration: ContainerConfiguration?
     public let containerRootFilesystem: Filesystem?
     public let options: ContainerCreateOptions?
     public let runtimeData: Data?
@@ -94,6 +94,11 @@ public struct RuntimeConfiguration: Codable, Sendable {
             try? FileDescriptorOps.unlinkRecursive(root, filename: name)
             throw error
         }
+    }
+
+    /// Replaces the runtime configuration of an existing bundle.
+    public func replaceRuntimeConfiguration() throws {
+        try JSONEncoder().encode(self).write(to: self.runtimeConfigurationPath, options: .atomic)
     }
 
     public static func readRuntimeConfiguration(from runtimeConfigurationPath: URL) throws -> RuntimeConfiguration {
