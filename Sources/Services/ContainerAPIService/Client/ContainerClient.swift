@@ -243,6 +243,16 @@ public struct ContainerClient: Sendable {
         }
     }
 
+    /// Rename a stopped container.
+    ///
+    /// Errors keep the server's code, such as `.notFound`, `.exists` or `.invalidState`.
+    public func rename(id: String, newId: String) async throws {
+        let request = XPCMessage(route: .containerRename)
+        request.set(key: .id, value: id)
+        request.set(key: .newId, value: newId)
+        try await xpcClient.send(request)
+    }
+
     /// Get the disk usage for a container.
     public func diskUsage(id: String) async throws -> UInt64 {
         let request = XPCMessage(route: .containerDiskUsage)

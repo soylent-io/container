@@ -26,6 +26,8 @@ public enum XPCKeys: String {
     case containers
     /// ID key.
     case id
+    /// New ID for a renamed container.
+    case newId
     // ID for a process.
     case processIdentifier
     /// Container configuration key.
@@ -171,6 +173,7 @@ public enum XPCRoute: String {
     case containerCopyOut
     case containerExport
     case containerClean
+    case containerRename
 
     case pluginLoad
     case pluginGet

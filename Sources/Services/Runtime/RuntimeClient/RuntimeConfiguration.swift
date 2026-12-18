@@ -22,12 +22,12 @@ import Foundation
 public struct RuntimeConfiguration: Codable, Sendable {
     static let runtimeConfigurationFilename = "runtime-configuration.json"
 
-    public let path: URL
+    public var path: URL
     // TODO: Remove runtime-specific fields (initialFilesystem, kernel, containerRootFilesystem).
     // These should be encoded into the opaque `runtimeData` field by the CLI.
     public let initialFilesystem: Filesystem
     public let kernel: Kernel
-    public let containerConfiguration: ContainerConfiguration?
+    public var containerConfiguration: ContainerConfiguration?
     public let containerRootFilesystem: Filesystem?
     public let options: ContainerCreateOptions?
     public let runtimeData: Data?
@@ -60,7 +60,7 @@ public struct RuntimeConfiguration: Codable, Sendable {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
 
         let data = try JSONEncoder().encode(self)
-        try data.write(to: self.runtimeConfigurationPath)
+        try data.write(to: self.runtimeConfigurationPath, options: .atomic)
     }
 
     public static func readRuntimeConfiguration(from runtimeConfigurationPath: URL) throws -> RuntimeConfiguration {

@@ -114,4 +114,18 @@ extension AttachmentOptions {
         let name = hostname.hasSuffix(".") ? String(hostname.dropLast()) : hostname
         return name.lowercased()
     }
+
+    /// Returns the hostname that a container gets on an attachment by default.
+    ///
+    /// The first attachment gets a fully qualified name: the ID itself if it has a dot, otherwise the ID
+    /// in `dnsDomain`, or the bare ID without a domain. The other attachments get the bare ID.
+    public static func defaultHostname(containerId: String, primary: Bool, dnsDomain: String?) -> String {
+        guard primary else {
+            return containerId
+        }
+        if containerId.contains(".") {
+            return "\(containerId)."
+        }
+        return dnsDomain.map { "\(containerId).\($0)." } ?? containerId
+    }
 }

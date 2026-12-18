@@ -197,3 +197,45 @@ public struct ContainerConfiguration: Sendable, Codable {
         self.initProcess = process
     }
 }
+
+extension ContainerConfiguration {
+    /// Returns the configuration with its ID changed to `newId`.
+    ///
+    /// A hostname that is the default for the old ID (see `AttachmentOptions.defaultHostname`) becomes
+    /// the default for the new ID, and aliases at or below it move with it. Other hostnames and
+    /// aliases are kept.
+    public func renamed(to newId: String, dnsDomain: String?) -> ContainerConfiguration {
+        var config = self
+        config.id = newId
+        config.networks = networks.enumerated().map { index, attachment in
+            let options = attachment.options
+            let primary = index == 0
+            guard options.hostname == AttachmentOptions.defaultHostname(containerId: id, primary: primary, dnsDomain: dnsDomain) else {
+                return attachment
+            }
+            let hostname = AttachmentOptions.defaultHostname(containerId: newId, primary: primary, dnsDomain: dnsDomain)
+            let aliases = options.aliases.map {
+                Self.rebase(alias: $0, from: AttachmentOptions.canonicalHostname(options.hostname), to: AttachmentOptions.canonicalHostname(hostname))
+            }
+            return AttachmentConfiguration(
+                network: attachment.network,
+                options: AttachmentOptions(hostname: hostname, macAddress: options.macAddress, mtu: options.mtu, aliases: aliases)
+            )
+        }
+        return config
+    }
+
+    /// Moves an alias at or below the name `old` to the same place below `new`. Other aliases are kept.
+    private static func rebase(alias: String, from old: String, to new: String) -> String {
+        let prefix = alias.hasPrefix(".") ? "." : ""
+        let name = alias.dropFirst(prefix.count)
+        let lowered = name.lowercased()
+        if lowered == old {
+            return prefix + new
+        }
+        guard lowered.hasSuffix("." + old) else {
+            return alias
+        }
+        return prefix + name.dropLast(old.count) + new
+    }
+}
