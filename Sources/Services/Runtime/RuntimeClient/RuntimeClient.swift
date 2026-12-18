@@ -123,11 +123,7 @@ extension RuntimeClient {
             request.set(key: RuntimeKeys.networkBootstrapInfos.rawValue, value: infosData)
             try await self.client.send(request)
         } catch {
-            throw ContainerizationError(
-                .internalError,
-                message: "failed to bootstrap container \(self.id)",
-                cause: error
-            )
+            throw ContainerizationError(wrapping: error, message: "failed to bootstrap container \(self.id)")
         }
     }
 
@@ -185,11 +181,7 @@ extension RuntimeClient {
         do {
             try await self.client.send(request)
         } catch {
-            throw ContainerizationError(
-                .internalError,
-                message: "failed to start process \(id) in container \(self.id)",
-                cause: error
-            )
+            throw ContainerizationError(wrapping: error, message: "failed to start process \(id) in container \(self.id)")
         }
     }
 
