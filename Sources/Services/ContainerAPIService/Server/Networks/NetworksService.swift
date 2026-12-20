@@ -319,16 +319,7 @@ public actor NetworksService {
 
             // prevent container operations while we atomically check and delete
             try await self.containersService.withContainerList(logMetadata: ["acquirer": "\(#function)", "id": "\(id)"]) { containers in
-                // find all containers that refer to the network
-                var referringContainers = Set<String>()
-                for container in containers {
-                    for attachmentConfiguration in container.configuration.networks {
-                        if attachmentConfiguration.network == id {
-                            referringContainers.insert(container.configuration.id)
-                            break
-                        }
-                    }
-                }
+                let referringContainers = Self.containers(referringTo: id, in: containers)
 
                 // bail if any referring containers
                 guard referringContainers.isEmpty else {
@@ -485,6 +476,15 @@ public actor NetworksService {
             args: args,
             instanceId: configuration.id
         )
+    }
+
+    /// The IDs of `containers` attached to network `id`, by their configuration or, for a container
+    /// sharing another's network, through the attachments of the VM it runs in.
+    static func containers(referringTo id: String, in containers: [ContainerSnapshot]) -> Set<String> {
+        Set(
+            containers.filter { container in
+                container.configuration.networks.contains { $0.network == id } || container.networks.contains { $0.network == id }
+            }.map { $0.configuration.id })
     }
 
     private func deregisterService(configuration: NetworkConfiguration) async throws {

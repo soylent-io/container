@@ -63,6 +63,10 @@ public actor RuntimeService {
     private var memoryReclaimState = MemoryReclaimPolicy.State()
     /// Exec sessions running in the pod. Guests count theirs in their host's service.
     private var podExecSessions = 0
+    /// Guests added to this service's pod and not stopped yet. The VM runs until they and the owner stop.
+    private var activeGuests: Set<String> = []
+    /// Whether this service's pod VM was created and not stopped yet.
+    private var podLive = false
 
     private static let sshAuthSocketGuestPath = "/var/host-services/ssh-auth.sock"
     private static let sshAuthSocketEnvVar = "SSH_AUTH_SOCK"
@@ -341,6 +345,7 @@ public actor RuntimeService {
 
             do {
                 try await pod.create()
+                await self.setPodLive(true)
 
                 try await self.initializeWaiters(for: id)
                 try await self.monitor.registerProcess(id: config.id, onExit: self.onContainerExit)
@@ -589,14 +594,22 @@ public actor RuntimeService {
             case .running, .paused, .booted:
                 // Resume so the workload gets the stop signal.
                 try await self.resumeIfPaused()
+                let previous = await self.state
                 await self.setState(.stopping)
 
                 let ctr = try await self.getContainer()
-                let exitStatus = try await self.gracefulStopContainer(
+                let (exitStatus, stopError) = await self.gracefulStopContainer(
                     ctr.container,
                     signal: signal,
                     timeout: timeout
                 )
+                if let stopError, await (self.host ?? self).vmOutlives(ctr.container.id) {
+                    // Its processes may still run in the VM the others keep using: don't report it stopped.
+                    // A later stop tries again; once its init exits, it stops as usual.
+                    await self.setState(previous)
+                    throw ContainerizationError(
+                        .internalError, message: "failed to stop the container; other containers keep running in its VM", cause: stopError)
+                }
 
                 do {
                     if case .stopped = await self.state {
@@ -1258,7 +1271,7 @@ public actor RuntimeService {
 
     /// Samples the VM and moves its balloon target as `policy` decides.
     private func reclaimMemory(policy: MemoryReclaimPolicy, start: ContinuousClock.Instant) async {
-        guard self.state == .running, let info = try? self.getContainer() else {
+        guard self.vmRunsUnpaused, let info = try? self.getContainer() else {
             // Paused or stopping: start over when it runs again.
             self.memoryReclaimState = .init()
             return
@@ -1266,8 +1279,8 @@ public actor RuntimeService {
         // An exec session makes the VM busy whatever the sample says: don't wait for one.
         let sample = self.podExecSessions > 0 ? nil : await Self.sampleMemory(info.container, start: start, log: self.log)
         await self.lock.withLock { [self] _ in
-            // setMemory may have run, or the container stopped, while sampling.
-            guard await self.state == .running, await self.memoryReclaimTask != nil else {
+            // setMemory may have run, or the VM stopped, while sampling.
+            guard await self.vmRunsUnpaused, await self.memoryReclaimTask != nil else {
                 return
             }
             do {
@@ -1292,6 +1305,11 @@ public actor RuntimeService {
                 self.log.warning("memory reclaim failed to set the VM's memory target", metadata: ["error": "\(error)"])
             }
         }
+    }
+
+    /// Whether the pod's VM runs and isn't paused.
+    private var vmRunsUnpaused: Bool {
+        self.podLive && self.state != .paused
     }
 
     private func stepMemoryReclaim(policy: MemoryReclaimPolicy, sample: MemoryReclaimPolicy.Sample?, memory: MemoryReclaimPolicy.Memory) -> MemoryReclaimPolicy.Decision {
@@ -1524,6 +1542,7 @@ public actor RuntimeService {
             forwarder.close()
             try? await forwarder.wait()
         }
+        self.socketForwarders = []
         log.info("closed forwarders")
     }
 
@@ -1667,7 +1686,37 @@ public actor RuntimeService {
     ) async throws {
         try await self.lock.withLock { [self] _ in
             try await self.podContext().pod.addContainer(id, rootfs: rootfs, configuration: configuration)
+            await self.guestAdded(id)
         }
+    }
+
+    /// `memberStopped` for a guest, under the host's `lock`.
+    func guestStopped(_ id: String) async {
+        await self.lock.withLock { [self] _ in
+            await self.memberStopped(id)
+        }
+    }
+
+    /// Records that container `id` of this service's pod stopped, and stops the VM once the owner and
+    /// every guest have. The caller holds `lock`.
+    private func memberStopped(_ id: String) async {
+        self.activeGuests.remove(id)
+        guard id == self.container?.container.id || self.isFinished else {
+            return
+        }
+        guard self.activeGuests.isEmpty else {
+            self.log.info("keeping the VM for the containers sharing its network", metadata: ["guests": "\(self.activeGuests.sorted())"])
+            return
+        }
+        await self.stopPod()
+    }
+
+    private func guestAdded(_ id: String) {
+        self.activeGuests.insert(id)
+    }
+
+    private func setPodLive(_ live: Bool) {
+        self.podLive = live
     }
 
     /// Adds this service's container to the host container's pod. Its network, hostname and hosts
@@ -1898,7 +1947,8 @@ public actor RuntimeService {
         return container
     }
 
-    private func gracefulStopContainer(_ lc: PodContainer, signal: Signal, timeout: Duration) async throws -> ExitStatus {
+    /// Returns the exit status, and the error stopping the container failed with, if it did.
+    private func gracefulStopContainer(_ lc: PodContainer, signal: Signal, timeout: Duration) async -> (ExitStatus, (any Error)?) {
         // Try and gracefully shut down the process. Even if this succeeds we need to power off
         // the vm, but we should try this first always.
         var code = ExitStatus(exitCode: 255)
@@ -1925,31 +1975,64 @@ public actor RuntimeService {
                 return code
             }
         } catch {
-            self.log.error("graceful stop failed; forcing vm shutdown", metadata: ["error": "\(error)"])
+            self.log.error("graceful stop failed; killing the container", metadata: ["error": "\(error)"])
         }
 
-        // Now actually bring down the vm.
-        try await lc.stop()
+        do {
+            try await lc.stop()
+        } catch {
+            self.log.error("failed to stop container", metadata: ["error": "\(error)"])
+            return (code, error)
+        }
 
-        return code
+        return (code, nil)
+    }
+
+    /// Whether the VM keeps running other containers of the pod once container `id` stops.
+    func vmOutlives(_ id: String) -> Bool {
+        let owner = self.container?.container.id
+        return !self.activeGuests.subtracting([id]).isEmpty || (id != owner && !self.isFinished)
+    }
+
+    /// Stops the pod's VM with every container in it, and releases its network addresses. The caller holds `lock`.
+    private func stopPod() async {
+        await self.stopMemoryReclaim()
+        if let info = self.container {
+            do {
+                try await info.container.pod.stop()
+            } catch {
+                self.log.error("failed to stop the VM", metadata: ["error": "\(error)"])
+            }
+        }
+        self.podLive = false
+
+        for session in networkSessions { session.close() }
+        networkSessions = []
     }
 
     private func cleanUpContainer(containerInfo: ContainerInfo, exitStatus: ExitStatus? = nil) async throws {
         self.stopPeriodicClean()
-        await self.stopMemoryReclaim()
         let container = containerInfo.container
         let id = container.id
 
-        do {
-            try await container.stop()
-        } catch {
-            self.log.error("failed to stop container during cleanup", metadata: ["error": "\(error)"])
+        // An owner whose bootstrap failed before the VM existed has nothing to stop but its network.
+        if self.host != nil || self.podLive {
+            do {
+                try await container.stop()
+            } catch {
+                self.log.error("failed to stop container during cleanup", metadata: ["error": "\(error)"])
+            }
         }
-
-        await self.stopSocketForwarders()
-
-        for session in networkSessions { session.close() }
-        networkSessions = []
+        if self.host == nil {
+            // The published ports are the owner's; containers sharing its network can't publish their own.
+            await self.stopSocketForwarders()
+        }
+        // Before the waiters are released: the API server deregisters the helper once it sees the last member stopped.
+        if let host = self.host {
+            await host.guestStopped(id)
+        } else {
+            await self.memberStopped(id)
+        }
 
         let status = exitStatus ?? ExitStatus(exitCode: 255)
         self.releaseWaiters(for: id, status: status)

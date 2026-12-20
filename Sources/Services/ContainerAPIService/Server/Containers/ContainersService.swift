@@ -61,6 +61,10 @@ public actor ContainersService {
 
     private let lock: AsyncLock
     private var containers: [String: ContainerState]
+    /// Deleted containers whose VM still runs containers sharing its network, by container ID.
+    private var retiredPods: [String: RetiredPod] = [:]
+    /// The directory under the container root holding retired bundles.
+    static let retiredDirectory = ".retired"
 
     // FIXME: Find a better mechanism for services running on the APIServer to work with each other
     private weak var networksService: NetworksService?
@@ -96,20 +100,13 @@ public actor ContainersService {
             includingPropertiesForKeys: [.isDirectoryKey]
         )
         directories = directories.filter {
-            $0.isDirectory
+            $0.isDirectory && $0.lastPathComponent != Self.retiredDirectory
         }
 
         let runtimePlugins = loader.findPlugins().filter { $0.hasType(.runtime) }
+        await Self.deleteRetiredBundles(root: root, plugins: runtimePlugins, log: log)
         var bundles = directories.map { dir in StoredBundle(path: dir, loaded: Result { try Self.getContainerConfiguration(at: dir) }) }
         Self.finishInterruptedRenames(&bundles, root: root, dnsDomain: dnsDomain, log: log)
-        // Containers whose network a kept container shares are kept too.
-        let podIDs = Set(
-            bundles.compactMap { bundle -> String? in
-                guard case .success(let (config, options)) = bundle.loaded, !(options?.autoRemove ?? false) else {
-                    return nil
-                }
-                return config.networkContainer
-            })
         var results = [String: ContainerState]()
         for bundle in bundles {
             let dir = bundle.path
@@ -128,34 +125,14 @@ public actor ContainersService {
                     )
                 }
 
-                if options?.autoRemove ?? false, !podIDs.contains(config.id) {
+                if options?.autoRemove ?? false {
                     log.info(
                         "reap auto-remove container",
                         metadata: [
                             "id": "\(config.id)"
                         ])
 
-                    let label = Self.fullLaunchdServiceLabel(
-                        runtimeName: config.runtimeHandler,
-                        instanceId: config.id)
-
-                    var status: Int32 = -1
-                    try? ServiceManager.deregister(fullServiceLabel: label, status: &status)
-                    if status != 0 {
-                        log.warning(
-                            "failed to deregister service",
-                            metadata: [
-                                "id": "\(config.id)",
-                                "service": "\(label)",
-                                "status": "\(status)",
-                            ]
-                        )
-                    }
-
-                    await RuntimeCleanupHook.run(plugin: plugin, root: dir, id: config.id, log: log)
-
-                    let bundle = ContainerResource.Bundle(path: dir)
-                    try? bundle.delete()
+                    await Self.deleteBundle(at: dir, configuration: config, plugins: [plugin], log: log)
                     continue
                 }
 
@@ -179,6 +156,64 @@ public actor ContainersService {
             }
         }
         return results
+    }
+
+    /// Deletes the bundles retired while their VM ran other containers; their helpers are gone at boot.
+    private static func deleteRetiredBundles(root: URL, plugins: [Plugin], log: Logger) async {
+        let retired = root.appendingPathComponent(Self.retiredDirectory)
+        let bundles = (try? FileManager.default.contentsOfDirectory(at: retired, includingPropertiesForKeys: nil)) ?? []
+        for path in bundles {
+            await Self.deleteBundle(at: path, configuration: try? ContainerResource.Bundle(path: path).configuration, plugins: plugins, log: log)
+        }
+        try? FileManager.default.removeItem(at: retired)
+    }
+
+    /// Runs the runtime's cleanup hook for the bundle at `path`, then deletes it.
+    private static func deleteBundle(at path: URL, configuration: ContainerConfiguration?, plugins: [Plugin], log: Logger) async {
+        if let configuration {
+            if let plugin = plugins.first(where: { $0.name == configuration.runtimeHandler }) {
+                await RuntimeCleanupHook.run(plugin: plugin, root: path, id: configuration.id, log: log)
+            } else {
+                log.warning(
+                    "no runtime plugin for container; skipping cleanup hook", metadata: ["id": "\(configuration.id)", "runtime": "\(configuration.runtimeHandler)"])
+            }
+        }
+        // Always try to delete the bundle directory, even if it's incomplete
+        do {
+            try ContainerResource.Bundle(path: path).delete()
+        } catch {
+            log.warning("failed to delete bundle for container", metadata: ["path": "\(path.path)", "error": "\(error)"])
+        }
+    }
+
+    /// Deregisters the runtime helpers left from an earlier run of the API server. Call it before
+    /// creating the service, which loads every container stopped and without a runtime client: such
+    /// a helper can't be reached, and its container couldn't start while its launchd job holds the label.
+    public static func deregisterRuntimeHelpers(loader: PluginLoader, log: Logger) {
+        let plugins = loader.findPlugins().filter { $0.hasType(.runtime) }
+        let labels: [String]
+        do {
+            labels = try ServiceManager.enumerate()
+        } catch {
+            log.warning("failed to list launchd services", metadata: ["error": "\(error)"])
+            return
+        }
+        let helpers = plugins.flatMap { plugin in Self.instanceIDs(in: labels, of: plugin.getLaunchdLabel()).map { (plugin, $0) } }
+        DispatchQueue.concurrentPerform(iterations: helpers.count) { index in
+            let (plugin, id) = helpers[index]
+            let label = Self.fullLaunchdServiceLabel(runtimeName: plugin.name, instanceId: id)
+            log.info("deregistering runtime service left from an earlier run", metadata: ["service": "\(label)"])
+            var status: Int32 = -1
+            try? ServiceManager.deregister(fullServiceLabel: label, status: &status)
+            if status != 0 {
+                log.warning("failed to deregister service", metadata: ["service": "\(label)", "status": "\(status)"])
+            }
+        }
+    }
+
+    /// The instance IDs of the launchd jobs in `labels` that run instances of the service labelled `label`.
+    static func instanceIDs(in labels: [String], of label: String) -> [String] {
+        labels.compactMap { $0.hasPrefix("\(label).") ? String($0.dropFirst(label.count + 1)) : nil }
     }
 
     /// List containers matching the given filters.
@@ -237,14 +272,28 @@ public actor ContainersService {
 
     /// Execute an operation with the current container list while maintaining atomicity
     /// This prevents race conditions where containers are created during the operation
+    /// The list includes deleted containers whose VM still holds their networks and volumes.
     public func withContainerList<T: Sendable>(
         logMetadata: Logger.Metadata? = nil,
         _ operation: @Sendable @escaping ([ContainerSnapshot]) async throws -> T
     ) async throws -> T {
         try await lock.withLock(logMetadata: logMetadata) { context in
-            let snapshots = await self.containers.values.map { $0.snapshot }
+            let snapshots = await Self.snapshots(of: self.containers, retired: self.retiredPods)
             return try await operation(snapshots)
         }
+    }
+
+    /// A deleted container whose VM still runs containers sharing its network.
+    struct RetiredPod {
+        let configuration: ContainerConfiguration
+        /// Its bundle, which the VM runs from; `nil` if it couldn't be kept.
+        let bundle: URL?
+    }
+
+    /// The snapshots of `containers` and, as stopped, of the `retired` pods.
+    static func snapshots(of containers: [String: ContainerState], retired: [String: RetiredPod]) -> [ContainerSnapshot] {
+        containers.values.map { $0.snapshot }
+            + retired.values.map { ContainerSnapshot(configuration: $0.configuration, status: .stopped, networks: [], startedDate: nil) }
     }
 
     /// Calculate disk usage for containers
@@ -412,6 +461,13 @@ public actor ContainersService {
             // is also a very simple check and faster than doing an rpc to get the same result.
             if state.client != nil {
                 return
+            }
+            // Guests only start in a running container: these run in its VM from before it stopped.
+            let active = await self.activeGuests(of: id)
+            if !active.isEmpty {
+                throw ContainerizationError(
+                    .invalidState,
+                    message: "container \(id) can not start while containers \(Self.ids(active)) sharing its network still run in its VM")
             }
 
             let path = self.containerRoot.appendingPathComponent(id)
@@ -965,13 +1021,6 @@ public actor ContainersService {
         }
 
         let state = try self._getContainerState(id: id)
-        let guests = self.guests(of: id)
-        guard guests.isEmpty else {
-            throw ContainerizationError(
-                .invalidState,
-                message: "container \(id) can not be deleted: containers \(Self.ids(guests)) share its network"
-            )
-        }
         switch state.snapshot.status {
         case .running, .paused:
             if !force {
@@ -1308,6 +1357,7 @@ public actor ContainersService {
         }
 
         await self.exitMonitor.stopTracking(id: id)
+        let wasActive = state.client != nil
 
         // Shutdown and deregister the runtime service
         self.log.info("shutting down runtime service", metadata: ["id": "\(id)"])
@@ -1315,10 +1365,6 @@ public actor ContainersService {
         let path = self.containerRoot.appendingPathComponent(id)
         let bundle = ContainerResource.Bundle(path: path)
         let config = try bundle.configuration
-        let label = Self.fullLaunchdServiceLabel(
-            runtimeName: config.runtimeHandler,
-            instanceId: id
-        )
 
         // Try to shutdown the client gracefully, but if the runtime service
         // is already dead (e.g., killed externally), we should still continue
@@ -1336,15 +1382,30 @@ public actor ContainersService {
             }
         }
 
-        // Deregister the service, launchd will terminate the process.
-        // This may also fail if the service was already deregistered or
-        // the process was killed externally. A container in another container's
-        // pod has no service of its own.
+        state.snapshot.status = .stopped
+        state.snapshot.networks = []
+        state.client = nil
+        await self.setContainerState(id, state, context: context)
+        await self.releaseHelper(of: config, wasActive: wasActive)
+
+        let options = try getContainerCreationOptions(id: id)
+        if options.autoRemove {
+            try await self.cleanUp(id: id, context: context)
+        }
+    }
+
+    /// Deregisters the helper whose VM ran the container of `config`, once nothing runs in that VM.
+    private func releaseHelper(of config: ContainerConfiguration, wasActive: Bool) async {
+        let id = config.networkContainer ?? config.id
+        guard wasActive, self.containers[id]?.client == nil, self.activeGuests(of: id).isEmpty else {
+            return
+        }
+
+        // Launchd terminates the process. This may fail if the service was already deregistered or the process was killed externally.
+        let label = Self.fullLaunchdServiceLabel(runtimeName: config.runtimeHandler, instanceId: id)
         do {
-            if config.networkContainer == nil {
-                try ServiceManager.deregister(fullServiceLabel: label)
-                self.log.info("deregistered runtime service", metadata: ["id": "\(id)"])
-            }
+            try ServiceManager.deregister(fullServiceLabel: label)
+            self.log.info("deregistered runtime service", metadata: ["id": "\(id)"])
         } catch {
             self.log.error(
                 "failed to deregister runtime service",
@@ -1353,16 +1414,8 @@ public actor ContainersService {
                     "error": "\(error)",
                 ])
         }
-
-        state.snapshot.status = .stopped
-        state.snapshot.networks = []
-        state.client = nil
-        await self.setContainerState(id, state, context: context)
-
-        let options = try getContainerCreationOptions(id: id)
-        // Keep a container others share the network of; it goes with its last guest.
-        if options.autoRemove && self.guests(of: id).isEmpty {
-            try await self.cleanUp(id: id, context: context)
+        if let retired = self.retiredPods.removeValue(forKey: id), let bundle = retired.bundle {
+            await Self.deleteBundle(at: bundle, configuration: retired.configuration, plugins: self.runtimePlugins, log: self.log)
         }
     }
 
@@ -1430,7 +1483,7 @@ public actor ContainersService {
     /// Fails if containers sharing the network of `id` run in its VM: pausing it would freeze them
     /// without their runtimes knowing.
     private func checkNoActiveGuests(of id: String, before operation: String) throws {
-        let activeGuests = self.guests(of: id).filter { $0.client != nil }
+        let activeGuests = self.activeGuests(of: id)
         guard activeGuests.isEmpty else {
             throw ContainerizationError(
                 .unsupported, message: "container \(id) can not \(operation): containers \(Self.ids(activeGuests)) share its network")
@@ -1440,6 +1493,11 @@ public actor ContainersService {
     /// The containers sharing the network of `id`.
     private func guests(of id: String) -> [ContainerState] {
         self.containers.values.filter { $0.snapshot.configuration.networkContainer == id }
+    }
+
+    /// The containers sharing the network of `id` that run in its VM, or are being started there.
+    private func activeGuests(of id: String) -> [ContainerState] {
+        self.guests(of: id).filter { $0.client != nil }
     }
 
     private static func ids(_ states: [ContainerState]) -> String {
@@ -1497,45 +1555,26 @@ public actor ContainersService {
         // Only try to deregister service if we have a valid config
         // TODO: Change this so we don't have to reread the config
         // possibly store the container ID to service label mapping
-        let plugin = config.flatMap { config in self.runtimePlugins.first { $0.name == config.runtimeHandler } }
-        if let config = config {
-            let label = Self.fullLaunchdServiceLabel(
-                runtimeName: config.runtimeHandler,
-                instanceId: id
-            )
-            try? ServiceManager.deregister(fullServiceLabel: label)
-
-            if let plugin {
-                await RuntimeCleanupHook.run(plugin: plugin, root: path, id: id, log: self.log)
-            } else {
-                self.log.warning("no runtime plugin for container; skipping cleanup hook", metadata: ["id": "\(id)", "runtime": "\(config.runtimeHandler)"])
-            }
+        let wasActive = self.containers.removeValue(forKey: id)?.client != nil
+        if let config {
+            await self.releaseHelper(of: config, wasActive: wasActive)
         }
 
-        // Always try to delete the bundle directory, even if it's incomplete
-        do {
-            try bundle.delete()
-        } catch {
-            self.log.warning(
-                "failed to delete bundle for container",
-                metadata: [
-                    "id": "\(id)",
-                    "error": "\(error)",
-                ])
-        }
-
-        self.containers.removeValue(forKey: id)
-
-        // Remove an auto-remove container that was kept for its last guest.
-        if let podID = config?.networkContainer, let pod = self.containers[podID], pod.client == nil, self.guests(of: podID).isEmpty,
-            (try? getContainerCreationOptions(id: podID))?.autoRemove == true
-        {
+        // The helper runs the VM from the bundle until containers sharing its network stop. A container
+        // with this ID created since can't have run while they do, so its bundle isn't the VM's.
+        if let config, config.networkContainer == nil, !self.activeGuests(of: id).isEmpty, self.retiredPods[id] == nil {
+            let retired = self.containerRoot.appendingPathComponent(Self.retiredDirectory).appendingPathComponent("\(id)-\(UUID().uuidString)")
             do {
-                try await self._cleanUp(id: podID)
+                try FileManager.default.createDirectory(at: retired.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try FileManager.default.moveItem(at: path, to: retired)
+                self.retiredPods[id] = RetiredPod(configuration: config, bundle: retired)
+                return
             } catch {
-                self.log.error("failed to remove auto-remove container", metadata: ["id": "\(podID)", "error": "\(error)"])
+                self.retiredPods[id] = RetiredPod(configuration: config, bundle: nil)
+                self.log.warning("failed to retire bundle of container", metadata: ["id": "\(id)", "error": "\(error)"])
             }
         }
+        await Self.deleteBundle(at: path, configuration: config, plugins: self.runtimePlugins, log: self.log)
     }
 
     private func cleanUp(id: String, context: AsyncLock.Context) async throws {
@@ -1584,7 +1623,9 @@ public actor ContainersService {
 
     /// The network attachments of every container but `id`.
     private func attachments(excluding id: String?) -> [AttachmentConfiguration] {
+        // A retired pod's VM keeps its names on the network until it stops.
         self.containers.filter { $0.key != id }.values.flatMap { $0.snapshot.configuration.networks }
+            + self.retiredPods.values.flatMap { $0.configuration.networks }
     }
 
     private func getContainerState(id: String, context: AsyncLock.Context) throws -> ContainerState {

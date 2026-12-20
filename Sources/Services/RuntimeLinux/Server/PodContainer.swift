@@ -133,12 +133,6 @@ struct PodContainer: Sendable {
         }
     }
 
-    /// Stops the container. The pod's owner stops the whole pod and its VM.
-    func stop() async throws {
-        if ownsPod {
-            try await pod.stop()
-        } else {
-            try await pod.stopContainer(id)
-        }
-    }
+    /// Stops the container. The VM keeps running; `LinuxPod.stop()` stops it.
+    func stop() async throws { try await pod.stopContainer(id) }
 }

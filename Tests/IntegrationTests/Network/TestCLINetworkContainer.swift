@@ -44,14 +44,93 @@ struct TestCLINetworkContainer {
             let guestAddresses = try f.doExec(guest, cmd: ["ip", "-4", "addr"])
             #expect(guestAddresses.contains("\(podAddress)"))
 
-            // The guest can not be paused on its own, and the pod container can not be deleted under it.
+            // The guest can not be paused on its own.
             #expect(try f.run(["pause", guest]).status != 0)
-            #expect(try f.run(["delete", "--force", pod]).status != 0)
 
-            // Stopping the pod container stops the guest.
+            // The guest keeps running, on the pod's network, after the pod container stops.
             try f.doStop(pod)
-            try await f.retry(attempts: 30) { try f.getContainerStatus(guest) == "stopped" }
+            #expect(try f.getContainerStatus(pod) == "stopped")
+            try Self.expectRunsOnNetwork(f, guest, address: "\(podAddress)")
+
+            // The pod container can't start again while the guest runs in its VM, and can once it stops.
+            let start = try f.run(["start", pod])
+            #expect(start.status != 0)
+            #expect(start.error.contains("still run in its VM"), "\(start.error)")
+            try f.doStop(guest)
+            try f.doStart(pod)
+            try await f.waitForContainerRunning(pod)
         }
+    }
+
+    @Test func testAutoRemovedPodKeepsGuestRunning() async throws {
+        try await Self.withPodAndGuest(podAutoRemove: true) { f, pod, guest, podAddress in
+            // An auto-remove pod container goes when it exits; its VM keeps serving the guest.
+            try f.doStop(pod)
+            try await f.retry(attempts: 30) { try f.run(["inspect", pod]).status != 0 }
+            try Self.expectRunsOnNetwork(f, guest, address: podAddress)
+
+            // Its ID can be used again once the guest stops.
+            try f.doStop(guest)
+            try await f.doLongRun(name: pod, autoRemove: true, waitUntilRunning: true)
+        }
+    }
+
+    @Test func testForceDeletePodKeepsGuestRunning() async throws {
+        try await Self.withPodAndGuest { f, pod, guest, podAddress in
+            try f.doRemove(pod, force: true)
+            #expect(try f.run(["inspect", pod]).status != 0)
+            try Self.expectRunsOnNetwork(f, guest, address: podAddress)
+
+            // The old VM keeps the pod's hostname on the network while the guest runs.
+            let create = try f.run(["create", "--name", pod, WarmupImage.alpine320.rawValue, "sleep", "infinity"])
+            #expect(create.status != 0)
+            #expect(create.error.contains("already exist"), "\(create.error)")
+            try Self.expectRunsOnNetwork(f, guest, address: podAddress)
+        }
+    }
+
+    @Test func testRecreatedPodTakesStoppedGuests() async throws {
+        try await Self.withPodAndGuest { f, pod, guest, _ in
+            try f.doStop(guest)
+            try f.doStop(pod)
+
+            // The pod container can be deleted under its stopped guest and created again.
+            try f.doRemove(pod)
+            try await f.doLongRun(name: pod, autoRemove: false, waitUntilRunning: true)
+            let podAddress = try #require(f.inspectContainer(pod).networks.first).ipv4Address.address
+
+            // The guest joins the new pod container.
+            try f.doStart(guest)
+            try await f.waitForContainerRunning(guest)
+            try Self.expectRunsOnNetwork(f, guest, address: "\(podAddress)")
+        }
+    }
+
+    /// Runs `body` with a running pod container, the pod's IPv4 address, and a running guest sharing its network.
+    private static func withPodAndGuest(
+        podAutoRemove: Bool = false,
+        _ body: (ContainerFixture, _ pod: String, _ guest: String, _ podAddress: String) async throws -> Void
+    ) async throws {
+        try await ContainerFixture.with { f in
+            let pod = "\(f.testID)-pod"
+            let guest = "\(f.testID)-guest"
+            f.addCleanup {
+                try f.doRemoveIfExists(guest, force: true, ignoreFailure: true)
+                try f.doRemoveIfExists(pod, force: true, ignoreFailure: true)
+            }
+            try await f.doLongRun(name: pod, autoRemove: podAutoRemove, waitUntilRunning: true)
+            let podAddress = try #require(f.inspectContainer(pod).networks.first).ipv4Address.address
+            try await f.doLongRun(
+                name: guest, args: ["--network", "container:\(pod)"], autoRemove: false, waitUntilRunning: true)
+            try await body(f, pod, guest, "\(podAddress)")
+        }
+    }
+
+    /// Expects `guest` to run and to have `address`.
+    private static func expectRunsOnNetwork(_ f: ContainerFixture, _ guest: String, address: String) throws {
+        #expect(try f.getContainerStatus(guest) == "running")
+        let addresses = try f.doExec(guest, cmd: ["ip", "-4", "addr"])
+        #expect(addresses.contains(address), "\(addresses)")
     }
 
     @Test func testRefusesPublishedPorts() async throws {

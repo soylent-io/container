@@ -81,20 +81,21 @@ struct ContainersServiceRenameTests {
 
     /// Writes a created container's bundle into `containers/<directory>`, as `create` and a first start leave it.
     @discardableResult
-    private static func createBundle(appRoot: URL, directory: String, configuration: ContainerConfiguration, autoRemove: Bool = false) throws -> URL {
+    private static func createBundle(appRoot: URL, directory: String, configuration: ContainerConfiguration) throws -> URL {
         let path = appRoot.appendingPathComponent("containers").appendingPathComponent(directory)
         try FileManager.default.createDirectory(at: path, withIntermediateDirectories: true)
+        let options = ContainerCreateOptions(autoRemove: false)
         let runtimeConfig = RuntimeConfiguration(
             path: path,
             initialFilesystem: .block(format: "ext4", source: "/init.ext4", destination: "/", options: ["ro"]),
             kernel: Kernel(path: URL(fileURLWithPath: "/kernel"), platform: .linuxArm),
             containerConfiguration: configuration,
-            options: ContainerCreateOptions(autoRemove: autoRemove)
+            options: options
         )
         try runtimeConfig.writeRuntimeConfiguration()
         let bundle = ContainerResource.Bundle(path: path)
         try bundle.set(configuration: configuration)
-        try bundle.write(filename: "options.json", value: ContainerCreateOptions(autoRemove: autoRemove))
+        try bundle.write(filename: "options.json", value: options)
         try bundle.write(filename: "kernel.json", value: Kernel(path: path.appendingPathComponent("kernel.bin"), platform: .linuxArm))
         return path
     }
@@ -246,11 +247,13 @@ struct ContainersServiceRenameTests {
             let pods = Dictionary(uniqueKeysWithValues: try await service.list().map { ($0.id, $0.configuration.networkContainer ?? "") })
             #expect(pods == ["pod2": "", "a": "pod2", "b": "pod2", "other": "elsewhere"])
 
-            // The guests keep the pod container from being deleted under its new ID.
-            await Self.expectError(.invalidState) { try await service.delete(id: "pod2", force: false) }
-
             let reloaded = try await makeService(appRoot: appRoot)
             #expect(Set(try await reloaded.list().filter { $0.configuration.networkContainer == "pod2" }.map { $0.id }) == ["a", "b"])
+
+            // The pod container can be deleted under its stopped guests, which keep its ID.
+            try await reloaded.delete(id: "pod2", force: false)
+            #expect(Set(try await reloaded.list().map { $0.id }) == ["a", "b", "other"])
+            #expect(try Self.storedNetworkContainers(at: containers.appendingPathComponent("a")) == ["pod2", "pod2"])
         }
     }
 
@@ -268,8 +271,6 @@ struct ContainersServiceRenameTests {
             #expect(try ContainerResource.Bundle(path: containers.appendingPathComponent("a2")).configuration.id == "a2")
             #expect(try Self.storedNetworkContainers(at: containers.appendingPathComponent("a2")) == ["pod", "pod"])
             #expect(try await service.list().first { $0.id == "a2" }?.configuration.networkContainer == "pod")
-            // The renamed guest still keeps the pod container.
-            await Self.expectError(.invalidState) { try await service.delete(id: "pod", force: false) }
         }
     }
 
@@ -278,14 +279,13 @@ struct ContainersServiceRenameTests {
         try await TemporaryStorage.withTempDir { root in
             let appRoot = URL(fileURLWithPath: root.string)
             let containers = appRoot.appendingPathComponent("containers")
-            // The auto-remove pod container was moved to `pod2` and one of its guests updated; the other still names `pod`.
-            try Self.createBundle(appRoot: appRoot, directory: "pod2", configuration: Self.configuration(id: "pod"), autoRemove: true)
+            // The pod container was moved to `pod2` and one of its guests updated; the other still names `pod`.
+            try Self.createBundle(appRoot: appRoot, directory: "pod2", configuration: Self.configuration(id: "pod"))
             try Self.createBundle(appRoot: appRoot, directory: "a", configuration: Self.guestConfiguration(id: "a", pod: "pod2"))
             try Self.createBundle(appRoot: appRoot, directory: "b", configuration: Self.guestConfiguration(id: "b", pod: "pod"))
 
             let service = try await makeService(appRoot: appRoot)
 
-            // The pod container is kept for its guests.
             #expect(Set(try await service.list().map { $0.id }) == ["pod2", "a", "b"])
             #expect(try ContainerResource.Bundle(path: containers.appendingPathComponent("pod2")).configuration.id == "pod2")
             for guest in ["a", "b"] {
