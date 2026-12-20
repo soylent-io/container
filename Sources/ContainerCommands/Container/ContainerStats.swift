@@ -220,6 +220,8 @@ extension Application {
                 try container.encodeIfPresent(stats.blockReadBytes, forKey: .blockReadBytes)
                 try container.encodeIfPresent(stats.blockWriteBytes, forKey: .blockWriteBytes)
                 try container.encodeIfPresent(stats.numProcesses, forKey: .numProcesses)
+                try container.encodeIfPresent(stats.memoryBalloonTargetBytes, forKey: .memoryBalloonTargetBytes)
+                try container.encodeIfPresent(stats.memoryBalloonSizeBytes, forKey: .memoryBalloonSizeBytes)
                 try container.encodeIfPresent(cpuUtilization, forKey: .cpuUtilization)
             }
 
@@ -234,6 +236,8 @@ extension Application {
                 case blockReadBytes
                 case blockWriteBytes
                 case numProcesses
+                case memoryBalloonTargetBytes
+                case memoryBalloonSizeBytes
             }
         }
 
@@ -320,8 +324,8 @@ extension Application {
             }
         }
 
-        private static func statsTable(_ statsData: [StatsSnapshot]) -> String {
-            let headerRow = ["Container ID", "Cpu %", "Memory Usage", "Net Rx/Tx", "Block I/O", "Pids"]
+        static func statsTable(_ statsData: [StatsSnapshot]) -> String {
+            let headerRow = ["Container ID", "Cpu %", "Memory Usage", "Balloon Size/Target", "Net Rx/Tx", "Block I/O", "Pids"]
             let notAvailable = "--"
             var rows = [headerRow]
 
@@ -338,6 +342,10 @@ extension Application {
                 let memUsageStr = stats2.memoryUsageBytes.map { Self.formatBytes($0) } ?? notAvailable
                 let memLimitStr = stats2.memoryLimitBytes.map { Self.formatBytes($0) } ?? notAvailable
                 row.append("\(memUsageStr) / \(memLimitStr)")
+
+                let balloonSizeStr = stats2.memoryBalloonSizeBytes.map { Self.formatBytes($0) } ?? notAvailable
+                let balloonTargetStr = stats2.memoryBalloonTargetBytes.map { Self.formatBytes($0) } ?? notAvailable
+                row.append("\(balloonSizeStr) / \(balloonTargetStr)")
 
                 let netRxStr = stats2.networkRxBytes.map { Self.formatBytes($0) } ?? notAvailable
                 let netTxStr = stats2.networkTxBytes.map { Self.formatBytes($0) } ?? notAvailable

@@ -36,6 +36,14 @@ public struct ContainerStats: Sendable, Codable {
     public var blockWriteBytes: UInt64?
     /// Number of processes in the container
     public var numProcesses: UInt64?
+    /// Memory the host asked the VM's memory balloon to take from the guest, in bytes.
+    /// The balloon belongs to the VM, so containers sharing one report the same value.
+    /// Nil if the VM has no balloon.
+    public var memoryBalloonTargetBytes: UInt64?
+    /// Memory the guest's balloon driver holds, in bytes. It lags the target while the guest
+    /// inflates or deflates the balloon, and the guest counts it as used memory.
+    /// Nil if the guest has no balloon driver.
+    public var memoryBalloonSizeBytes: UInt64?
 
     public init(
         id: String,
@@ -46,7 +54,9 @@ public struct ContainerStats: Sendable, Codable {
         networkTxBytes: UInt64?,
         blockReadBytes: UInt64?,
         blockWriteBytes: UInt64?,
-        numProcesses: UInt64?
+        numProcesses: UInt64?,
+        memoryBalloonTargetBytes: UInt64? = nil,
+        memoryBalloonSizeBytes: UInt64? = nil
     ) {
         self.id = id
         self.memoryUsageBytes = memoryUsageBytes
@@ -57,5 +67,7 @@ public struct ContainerStats: Sendable, Codable {
         self.blockReadBytes = blockReadBytes
         self.blockWriteBytes = blockWriteBytes
         self.numProcesses = numProcesses
+        self.memoryBalloonTargetBytes = memoryBalloonTargetBytes
+        self.memoryBalloonSizeBytes = memoryBalloonSizeBytes
     }
 }

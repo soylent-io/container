@@ -572,7 +572,9 @@ No options.
 
 ### `container stats`
 
-Displays real-time resource usage statistics for containers. Shows CPU percentage, memory usage, network I/O, block I/O, and process count. By default, continuously updates statistics in an interactive display (like `top`). Use `--no-stream` for a single snapshot.
+Displays real-time resource usage statistics for containers. Shows CPU percentage, memory usage, memory balloon size and target, network I/O, block I/O, and process count. By default, continuously updates statistics in an interactive display (like `top`). Use `--no-stream` for a single snapshot.
+
+The balloon target is the memory the host asked the VM's memory balloon to take from the guest (see `container update --memory`); the size is what the guest's balloon driver holds, which lags the target and counts as used memory in the guest. Both belong to the VM, so containers sharing one show the same values. In JSON, YAML and TOML output they are `memoryBalloonTargetBytes` and `memoryBalloonSizeBytes`, absent when the VM has no balloon.
 
 **Usage**
 

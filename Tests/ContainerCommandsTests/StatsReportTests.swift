@@ -29,7 +29,9 @@ private func makeSampleStats(
     networkTxBytes: UInt64? = 20,
     blockReadBytes: UInt64? = 30,
     blockWriteBytes: UInt64? = 40,
-    numProcesses: UInt64? = 1
+    numProcesses: UInt64? = 1,
+    memoryBalloonTargetBytes: UInt64? = 64 * 1024 * 1024,
+    memoryBalloonSizeBytes: UInt64? = 32 * 1024 * 1024
 ) -> ContainerResource.ContainerStats {
     ContainerResource.ContainerStats(
         id: id,
@@ -40,7 +42,9 @@ private func makeSampleStats(
         networkTxBytes: networkTxBytes,
         blockReadBytes: blockReadBytes,
         blockWriteBytes: blockWriteBytes,
-        numProcesses: numProcesses
+        numProcesses: numProcesses,
+        memoryBalloonTargetBytes: memoryBalloonTargetBytes,
+        memoryBalloonSizeBytes: memoryBalloonSizeBytes
     )
 }
 
@@ -199,6 +203,17 @@ struct StatsReportEncodingTests {
         #expect(decoded.id == stats.id)
         #expect(decoded.memoryUsageBytes == stats.memoryUsageBytes)
         #expect(decoded.cpuUsageUsec == stats.cpuUsageUsec)
+        #expect(decoded.memoryBalloonTargetBytes == stats.memoryBalloonTargetBytes)
+        #expect(decoded.memoryBalloonSizeBytes == stats.memoryBalloonSizeBytes)
+    }
+
+    @Test
+    func decodesStatsWithoutBalloonFields() throws {
+        // Stats from a runtime that predates the balloon fields.
+        let json = #"{"id":"busy","memoryUsageBytes":1024}"#
+        let decoded = try JSONDecoder().decode(ContainerResource.ContainerStats.self, from: Data(json.utf8))
+        #expect(decoded.memoryBalloonTargetBytes == nil)
+        #expect(decoded.memoryBalloonSizeBytes == nil)
     }
 
     @Test
@@ -234,5 +249,27 @@ struct StatsReportEncodingTests {
         #expect(toml.contains("0.125"))
         #expect(toml.contains("busy"))
         #expect(toml.contains("memoryUsageBytes"))
+    }
+}
+
+struct StatsTableTests {
+    private func table(_ stats: ContainerResource.ContainerStats) -> String {
+        let now = ContinuousClock.now
+        let snapshot = Application.ContainerStats.StatsSnapshot(
+            container: makeContainerSnapshot(), stats1: stats, sampledAt1: now, stats2: stats, sampledAt2: now)
+        return Application.ContainerStats.statsTable([snapshot])
+    }
+
+    @Test
+    func showsBalloonSizeAndTarget() {
+        let output = table(makeSampleStats())
+        #expect(output.contains("Balloon Size/Target"))
+        #expect(output.contains("32.00 MiB / 64.00 MiB"))
+    }
+
+    @Test
+    func showsPlaceholdersWithoutBalloon() {
+        let output = table(makeSampleStats(memoryBalloonTargetBytes: nil, memoryBalloonSizeBytes: nil))
+        #expect(output.contains("-- / --"))
     }
 }
