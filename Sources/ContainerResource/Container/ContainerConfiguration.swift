@@ -73,6 +73,8 @@ public struct ContainerConfiguration: Sendable, Codable {
     /// default set is used. Set to `[]` to opt out, or provide a custom list
     /// to override the default entirely.
     public var readonlyPaths: [String]?
+    /// When the runtime gives memory the container doesn't use back to the host.
+    public var memoryReclaim: MemoryReclaim = .off
     /// The time at which the container was created.
     public var creationDate: Date = Date()
 
@@ -102,6 +104,7 @@ public struct ContainerConfiguration: Sendable, Codable {
         case stopSignal
         case maskedPaths
         case readonlyPaths
+        case memoryReclaim
         case creationDate
     }
 
@@ -141,6 +144,7 @@ public struct ContainerConfiguration: Sendable, Codable {
         stopSignal = try container.decodeIfPresent(String.self, forKey: .stopSignal)
         maskedPaths = try container.decodeIfPresent([String].self, forKey: .maskedPaths)
         readonlyPaths = try container.decodeIfPresent([String].self, forKey: .readonlyPaths)
+        memoryReclaim = try container.decodeIfPresent(MemoryReclaim.self, forKey: .memoryReclaim) ?? .off
         creationDate = try container.decodeIfPresent(Date.self, forKey: .creationDate) ?? Date(timeIntervalSince1970: 0)
     }
 
@@ -163,6 +167,14 @@ public struct ContainerConfiguration: Sendable, Codable {
             self.searchDomains = searchDomains
             self.options = options
         }
+    }
+
+    /// When the runtime gives a container's unused memory back to the host, through the VM's memory balloon.
+    public enum MemoryReclaim: String, Sendable, Codable, CaseIterable {
+        /// Never: the VM keeps all its memory.
+        case off
+        /// While the container is idle.
+        case idle
     }
 
     /// Resources like cpu, memory, and storage quota.

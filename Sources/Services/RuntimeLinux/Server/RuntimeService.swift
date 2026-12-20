@@ -58,6 +58,11 @@ public actor RuntimeService {
     /// Set when this service runs a container in another container's pod (`--network container:<id>`).
     private let host: RuntimeService?
     private var periodicCleanTask: Task<Void, Never>? = nil
+    /// Idle memory reclaim for the pod's VM, while the container runs. Only the pod's owner reclaims.
+    private var memoryReclaimTask: Task<Void, Never>? = nil
+    private var memoryReclaimState = MemoryReclaimPolicy.State()
+    /// Exec sessions running in the pod. Guests count theirs in their host's service.
+    private var podExecSessions = 0
 
     private static let sshAuthSocketGuestPath = "/var/host-services/ssh-auth.sock"
     private static let sshAuthSocketEnvVar = "SSH_AUTH_SOCK"
@@ -379,6 +384,7 @@ public actor RuntimeService {
             }
             try await self.startInitProcess(lock: lock)
             await self.setState(.running)
+            await self.startMemoryReclaim()
             return true
         }
 
@@ -486,6 +492,8 @@ public actor RuntimeService {
                     try await self.monitor.registerProcess(
                         id: id,
                         onExit: { id, exitStatus in
+                            // Only started processes are tracked, so this exec session was counted.
+                            await (self.host ?? self).execSessionEnded()
                             await self.releaseWaiters(for: id, status: exitStatus)
 
                             guard let process = await self.processes[id]?.process else {
@@ -1149,6 +1157,174 @@ public actor RuntimeService {
         self.periodicCleanTask = nil
     }
 
+    // MARK: Idle memory reclaim
+
+    /// The reclaim policy for a container with `labels`.
+    static func memoryReclaimPolicy(labels: [String: String]) -> MemoryReclaimPolicy {
+        var policy = MemoryReclaimPolicy()
+        if let seconds = labels[ResourceLabelKeys.memoryReclaimSampleInterval].flatMap(Int.init), seconds > 0 {
+            policy.sampleInterval = .seconds(seconds)
+        }
+        if let seconds = labels[ResourceLabelKeys.memoryReclaimIdleWindow].flatMap(Int.init), seconds >= 0 {
+            policy.idleWindow = .seconds(seconds)
+        }
+        return policy
+    }
+
+    /// Starts sampling the VM for idle memory reclaim, if the container asked for it and owns the pod.
+    private func startMemoryReclaim() {
+        guard self.memoryReclaimTask == nil, let info = try? self.getContainer(), info.config.memoryReclaim == .idle else {
+            return
+        }
+        guard self.host == nil else {
+            self.log.warning("memory reclaim follows the pod's owner: ignoring --memory-reclaim for a container that shares another's network")
+            return
+        }
+        let policy = Self.memoryReclaimPolicy(labels: info.config.labels)
+        self.memoryReclaimState = .init()
+        self.log.info("starting idle memory reclaim", metadata: ["policy": "\(policy)"])
+        self.memoryReclaimTask = Task { [weak self] in
+            let start = ContinuousClock.now
+            while !Task.isCancelled {
+                guard let self else {
+                    break
+                }
+                await self.reclaimMemory(policy: policy, start: start)
+                try? await Task.sleep(for: policy.sampleInterval)
+            }
+        }
+    }
+
+    private func cancelMemoryReclaim() {
+        self.memoryReclaimTask?.cancel()
+        self.memoryReclaimTask = nil
+    }
+
+    /// Stops reclaim and gives the VM its memory back. The caller holds `lock`.
+    private func stopMemoryReclaim() async {
+        guard self.memoryReclaimTask != nil else {
+            return
+        }
+        self.cancelMemoryReclaim()
+        await self.restoreMemoryCeiling(reason: "reclaim stopped")
+    }
+
+    /// Gives the VM back what reclaim took, if anything.
+    private func restoreMemoryCeiling(reason: String) async {
+        guard let info = try? self.getContainer() else {
+            return
+        }
+        do {
+            let ceiling = self.memoryCeiling(info)
+            let size = PodContainer.memoryTarget(forLimit: info.config.resources.memoryInBytes)
+            guard let balloon = try await info.container.memoryBalloonTarget(), balloon > size - ceiling else {
+                return
+            }
+            try await info.container.setMemoryTarget(ceiling)
+            self.log.info(
+                "memory reclaim changed the VM's memory target",
+                metadata: ["from": "\(size - balloon)", "to": "\(ceiling)", "reason": "\(reason)"]
+            )
+        } catch {
+            self.log.warning("failed to give the VM its memory back", metadata: ["error": "\(error)"])
+        }
+    }
+
+    /// The most memory the VM may keep: its size, or less after setMemory.
+    private func memoryCeiling(_ info: ContainerInfo) -> UInt64 {
+        PodContainer.memoryTarget(forLimit: self.memoryLimit ?? info.config.resources.memoryInBytes)
+    }
+
+    /// Counts an exec session that is about to start, and gives a shrunk VM its memory back first.
+    private func execSessionStarted() async {
+        self.podExecSessions += 1
+        guard self.memoryReclaimTask != nil else {
+            return
+        }
+        self.memoryReclaimState = .init()
+        await self.restoreMemoryCeiling(reason: "exec session started")
+    }
+
+    /// `execSessionStarted` for a guest's exec, under the host's `lock` so it can't interleave with a reclaim step.
+    private func guestExecSessionStarted() async {
+        await self.lock.withLock { _ in
+            await self.execSessionStarted()
+        }
+    }
+
+    private func execSessionEnded() {
+        self.podExecSessions = max(0, self.podExecSessions - 1)
+    }
+
+    /// Samples the VM and moves its balloon target as `policy` decides.
+    private func reclaimMemory(policy: MemoryReclaimPolicy, start: ContinuousClock.Instant) async {
+        guard self.state == .running, let info = try? self.getContainer() else {
+            // Paused or stopping: start over when it runs again.
+            self.memoryReclaimState = .init()
+            return
+        }
+        // An exec session makes the VM busy whatever the sample says: don't wait for one.
+        let sample = self.podExecSessions > 0 ? nil : await Self.sampleMemory(info.container, start: start, log: self.log)
+        await self.lock.withLock { [self] _ in
+            // setMemory may have run, or the container stopped, while sampling.
+            guard await self.state == .running, await self.memoryReclaimTask != nil else {
+                return
+            }
+            do {
+                let size = PodContainer.memoryTarget(forLimit: info.config.resources.memoryInBytes)
+                guard let balloon = try await info.container.memoryBalloonTarget() else {
+                    self.log.warning("the VM has no memory balloon: stopping memory reclaim")
+                    await self.cancelMemoryReclaim()
+                    return
+                }
+                let memory = MemoryReclaimPolicy.Memory(size: size, ceiling: await self.memoryCeiling(info), target: size - min(size, balloon))
+                let decision = await self.stepMemoryReclaim(policy: policy, sample: sample, memory: memory)
+                guard case .set(let target, let reason) = decision else {
+                    return
+                }
+                // setTargetVirtualMachineMemory rejects targets the VM can't take.
+                try await info.container.setMemoryTarget(target)
+                self.log.info(
+                    "memory reclaim changed the VM's memory target",
+                    metadata: ["from": "\(memory.target)", "to": "\(target)", "reason": "\(reason)"]
+                )
+            } catch {
+                self.log.warning("memory reclaim failed to set the VM's memory target", metadata: ["error": "\(error)"])
+            }
+        }
+    }
+
+    private func stepMemoryReclaim(policy: MemoryReclaimPolicy, sample: MemoryReclaimPolicy.Sample?, memory: MemoryReclaimPolicy.Memory) -> MemoryReclaimPolicy.Decision {
+        policy.step(&self.memoryReclaimState, sample: sample, execSessions: self.podExecSessions, memory: memory)
+    }
+
+    /// The pod's CPU and memory, summed over its containers. `nil` if the guest doesn't answer or
+    /// leaves something out.
+    private static func sampleMemory(_ container: PodContainer, start: ContinuousClock.Instant, log: Logger) async -> MemoryReclaimPolicy.Sample? {
+        let stats: [ContainerStatistics]
+        do {
+            // No IDs: the guest reports the containers it runs, leaving out stopped ones the pod still lists.
+            stats = try await container.pod.statistics(containerIDs: [], categories: [.cpu, .memory, .memoryBalloon])
+        } catch {
+            log.debug("memory reclaim sample failed", metadata: ["error": "\(error)"])
+            return nil
+        }
+        // The balloon belongs to the VM, so every container reports the same one.
+        guard let balloon = stats.first?.memoryBalloon, let available = balloon.memAvailableBytes else {
+            return nil
+        }
+        var sample = MemoryReclaimPolicy.Sample(
+            time: ContinuousClock.now - start, containers: [:], anonBytes: 0, memAvailableBytes: available, balloonBytes: balloon.sizeBytes ?? 0)
+        for stat in stats {
+            guard let cpu = stat.cpu, let memory = stat.memory else {
+                return nil
+            }
+            sample.containers[stat.id] = .init(cpuUsageUsec: cpu.usageUsec, refaults: memory.workingsetRefaultAnon + memory.workingsetRefaultFile)
+            sample.anonBytes += memory.anon
+        }
+        return sample
+    }
+
     /// Dial a vsock port on the virtual machine.
     ///
     /// - Parameters:
@@ -1237,7 +1413,19 @@ public actor RuntimeService {
         let process = try await container.exec(id, configuration: czConfig)
         try self.setUnderlyingProcess(id, process)
 
-        try await process.start()
+        // Count the session, which gives a shrunk VM its memory back, before it starts. Tracking
+        // can call onExit, which uncounts it, at once.
+        if let host = self.host {
+            await host.guestExecSessionStarted()
+        } else {
+            await self.execSessionStarted()
+        }
+        do {
+            try await process.start()
+        } catch {
+            await (self.host ?? self).execSessionEnded()
+            throw error
+        }
 
         let waitFunc: ExitMonitor.WaitHandler = {
             let code = try await process.wait()
@@ -1249,7 +1437,12 @@ public actor RuntimeService {
             }
             return code
         }
-        try await self.monitor.track(id: id, waitingOn: waitFunc)
+        do {
+            try await self.monitor.track(id: id, waitingOn: waitFunc)
+        } catch {
+            await (self.host ?? self).execSessionEnded()
+            throw error
+        }
     }
 
     private func startSocketForwarders(attachment: Attachment, publishedPorts: [PublishPort]) async throws {
@@ -1743,6 +1936,7 @@ public actor RuntimeService {
 
     private func cleanUpContainer(containerInfo: ContainerInfo, exitStatus: ExitStatus? = nil) async throws {
         self.stopPeriodicClean()
+        await self.stopMemoryReclaim()
         let container = containerInfo.container
         let id = container.id
 

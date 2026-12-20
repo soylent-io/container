@@ -73,6 +73,27 @@ struct ContainerConfigurationResourcesTests {
     }
 }
 
+struct ContainerConfigurationMemoryReclaimTests {
+    @Test func roundTripsMemoryReclaim() throws {
+        var config = makeTestConfiguration()
+        config.memoryReclaim = .idle
+        let data = try JSONEncoder().encode(config)
+        let decoded = try JSONDecoder().decode(ContainerConfiguration.self, from: data)
+        #expect(decoded.memoryReclaim == .idle)
+    }
+
+    @Test func decodesMissingMemoryReclaimAsOff() throws {
+        var config = makeTestConfiguration()
+        config.memoryReclaim = .idle
+        let data = try JSONEncoder().encode(config)
+        var obj = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        obj.removeValue(forKey: "memoryReclaim")
+        let stripped = try JSONSerialization.data(withJSONObject: obj)
+        let decoded = try JSONDecoder().decode(ContainerConfiguration.self, from: stripped)
+        #expect(decoded.memoryReclaim == .off)
+    }
+}
+
 struct ContainerConfigurationCreationDateTests {
     @Test func roundTripsCreationDate() throws {
         let when = Date(timeIntervalSince1970: 1_700_000_000)

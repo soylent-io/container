@@ -179,6 +179,7 @@ public struct Flags {
             kernelArgs: [String],
             labels: [String],
             maskedPaths: [String],
+            memoryReclaim: String? = nil,
             mounts: [String],
             name: String?,
             networks: [String],
@@ -211,6 +212,7 @@ public struct Flags {
             self.kernelArgs = kernelArgs
             self.labels = labels
             self.maskedPaths = maskedPaths
+            self.memoryReclaim = memoryReclaim
             self.mounts = mounts
             self.name = name
             self.networks = networks
@@ -304,6 +306,15 @@ public struct Flags {
             )
         )
         public var maskedPaths: [String] = []
+
+        @Option(
+            name: .customLong("memory-reclaim"),
+            help: .init(
+                "When to give memory the container doesn't use back to the host: off or idle (default: container.memoryReclaim system property, else off)",
+                valueName: "mode"
+            )
+        )
+        public var memoryReclaim: String?
 
         @Option(name: .customLong("mount"), help: "Add a mount to the container (format: type=<>,source=<>,target=<>,readonly)")
         public var mounts: [String] = []

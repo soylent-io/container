@@ -130,18 +130,24 @@ final public class ContainerConfig: Codable, Sendable {
     public static let defaultCPUs = 4
     public static let defaultMemory = try! MemorySize("1g")
 
+    public static let defaultMemoryReclaim = "off"
+
     public let cpus: Int
     public let memory: MemorySize
     public let dns: ContainerDNSConfig?
+    /// The default for `--memory-reclaim`: off or idle.
+    public let memoryReclaim: String
 
     public init(
         cpus: Int = defaultCPUs,
         memory: MemorySize = defaultMemory,
-        dns: ContainerDNSConfig? = nil
+        dns: ContainerDNSConfig? = nil,
+        memoryReclaim: String = defaultMemoryReclaim
     ) {
         self.cpus = cpus
         self.memory = memory
         self.dns = dns
+        self.memoryReclaim = memoryReclaim
     }
 
     public init(from decoder: any Decoder) throws {
@@ -149,6 +155,7 @@ final public class ContainerConfig: Codable, Sendable {
         self.cpus = try container.decodeIfPresent(Int.self, forKey: .cpus) ?? Self.defaultCPUs
         self.memory = try container.decodeIfPresent(MemorySize.self, forKey: .memory) ?? Self.defaultMemory
         self.dns = try container.decodeIfPresent(ContainerDNSConfig.self, forKey: .dns)
+        self.memoryReclaim = try container.decodeIfPresent(String.self, forKey: .memoryReclaim) ?? Self.defaultMemoryReclaim
     }
 }
 

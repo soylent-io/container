@@ -105,6 +105,12 @@ public struct ResourceLabelKeys {
 
     /// Indicates a resource with a reserved or dedicated purpose.
     public static let role = "com.apple.container.resource.role"
+
+    /// Overrides idle memory reclaim's sample interval, in whole seconds. For tests.
+    public static let memoryReclaimSampleInterval = "com.apple.container.memory-reclaim.sample-interval"
+
+    /// Overrides how long a container must stay idle before memory reclaim starts, in whole seconds. For tests.
+    public static let memoryReclaimIdleWindow = "com.apple.container.memory-reclaim.idle-window"
 }
 
 /// System-defined values for resource the resource role label.

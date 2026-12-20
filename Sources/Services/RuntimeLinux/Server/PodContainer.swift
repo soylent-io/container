@@ -108,12 +108,28 @@ struct PodContainer: Sendable {
     }
 
     private func setBalloonTarget(for limit: UInt64) async throws {
+        try await setMemoryTarget(Self.memoryTarget(forLimit: limit))
+    }
+
+    /// The VM memory for a container memory limit: the limit plus the guest overhead, in whole MiB.
+    static func memoryTarget(forLimit limit: UInt64) -> UInt64 {
         let mib: UInt64 = 1 << 20
-        let target = (limit + VMResources.guestMemoryOverhead + mib - 1) & ~(mib - 1)
+        return (limit + VMResources.guestMemoryOverhead + mib - 1) & ~(mib - 1)
+    }
+
+    /// Asks the VM's balloon to leave the guest `target` bytes. Does nothing without a balloon.
+    func setMemoryTarget(_ target: UInt64) async throws {
         try await pod.withVirtualMachineInstance { vm in
             // Only VZ VMs have a memory balloon.
             guard let vm = vm as? VZVirtualMachineInstance else { return }
             try await vm.setTargetVirtualMachineMemory(size: target)
+        }
+    }
+
+    /// Memory the VM's balloon takes from the guest. `nil` without a balloon.
+    func memoryBalloonTarget() async throws -> UInt64? {
+        try await pod.withVirtualMachineInstance { vm in
+            await vm.memoryBalloonTarget()
         }
     }
 

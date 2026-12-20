@@ -205,6 +205,22 @@ struct ConfigurationLoaderTests {
             #expect(config.build.memory == BuildConfig.defaultMemory)
             #expect(config.container.cpus == 4)
             #expect(config.container.memory == ContainerConfig.defaultMemory)
+            #expect(config.container.memoryReclaim == "off")
+        }
+    }
+
+    @Test func containerMemoryReclaim() async throws {
+        try await TemporaryStorage.withTempDir { tempDir in
+            let toml = """
+                [container]
+                memoryReclaim = "idle"
+                """
+            let tmpFile = tempDir.appending("test.toml")
+            try Self.writeToml(toml, to: tmpFile)
+
+            let config: ContainerSystemConfig = try await ConfigurationLoader.load(configurationFiles: [tmpFile])
+            #expect(config.container.memoryReclaim == "idle")
+            #expect(config.container.cpus == ContainerConfig.defaultCPUs)
         }
     }
 

@@ -59,6 +59,7 @@ container run [<options>] <image> [<arguments> ...]
 *   `--kernel-arg <arg>`: Append a raw boot argument to the kernel command line (repeatable).
 *   `-l, --label <label>`: Add a key=value label to the container
 *   `--masked-path <path>`: **Experimental.** Hide a path inside the container, in addition to the runtime defaults (or `NONE` to clear prior values and the defaults)
+*   `--memory-reclaim <mode>`: When to give memory the container doesn't use back to the host: `off` or `idle` (default: the `container.memoryReclaim` system property, else `off`). With `idle`, after the container has used almost no CPU for 5 minutes, with no exec sessions, the VM's memory balloon takes the memory the guest has available, in steps; any activity gives it back at once
 *   `--mount <mount>`: Add a mount to the container (format: type=<>,source=<>,target=<>,readonly)
 *   `--name <name>`: Use the specified name as the container ID
 *   `--network <network>`: Attach the container to a network (format: `<name>[,mac=XX:XX:XX:XX:XX:XX][,mtu=VALUE][,alias=NAME]...`). Use `alias` to give the container additional DNS names; see [Give a container additional DNS names](networking.md#give-a-container-additional-dns-names). Use `container:<id>` to run the container in the VM of running container `<id>` and share its network; the container then can not publish ports, and can not be paused on its own
@@ -227,6 +228,7 @@ container create [<options>] <image> [<arguments> ...]
 *   `--kernel-arg <arg>`: Append a raw boot argument to the kernel command line (repeatable).
 *   `-l, --label <label>`: Add a key=value label to the container
 *   `--masked-path <path>`: **Experimental.** Hide a path inside the container, in addition to the runtime defaults (or `NONE` to clear prior values and the defaults)
+*   `--memory-reclaim <mode>`: When to give memory the container doesn't use back to the host: `off` or `idle` (default: the `container.memoryReclaim` system property, else `off`). With `idle`, after the container has used almost no CPU for 5 minutes, with no exec sessions, the VM's memory balloon takes the memory the guest has available, in steps; any activity gives it back at once
 *   `--mount <mount>`: Add a mount to the container (format: type=<>,source=<>,target=<>,readonly)
 *   `--name <name>`: Use the specified name as the container ID
 *   `--network <network>`: Attach the container to a network (format: `<name>[,mac=XX:XX:XX:XX:XX:XX][,mtu=VALUE][,alias=NAME]...`). Use `alias` to give the container additional DNS names; see [Give a container additional DNS names](networking.md#give-a-container-additional-dns-names). Use `container:<id>` to run the container in the VM of running container `<id>` and share its network; the container then can not publish ports, and can not be paused on its own
