@@ -239,9 +239,10 @@ extension XPCMessage {
         return nil
     }
 
+    /// Stores a duplicate of `value`'s descriptor. `value` is not closed and
+    /// stays owned by the caller.
     public func set(key: String, value: FileHandle) {
         let fd = xpc_fd_create(value.fileDescriptor)
-        close(value.fileDescriptor)
         lock.withLock {
             xpc_dictionary_set_value(self.object, key, fd)
         }
@@ -265,6 +266,8 @@ extension XPCMessage {
         return nil
     }
 
+    /// Stores duplicates of the descriptors in `value`. The handles are not
+    /// closed and stay owned by the caller.
     public func set(key: String, value: [FileHandle]) throws {
         let fdArray = xpc_array_create(nil, 0)
         for fh in value {
@@ -275,7 +278,6 @@ extension XPCMessage {
                 )
             }
             xpc_array_append_value(fdArray, xpcFd)
-            close(fh.fileDescriptor)
         }
         lock.withLock {
             xpc_dictionary_set_value(self.object, key, fdArray)

@@ -58,6 +58,7 @@ public struct ContainersHarness: Sendable {
             throw ContainerizationError(.invalidArgument, message: "container ID \(id) is not a valid container ID")
         }
         let stdio = message.stdio()
+        defer { XPCClient.closeHandles(stdio) }
 
         let data = message.dataNoCopy(key: .dynamicEnv)
         let env = try data.map { try JSONDecoder().decode([String: String].self, from: $0) } ?? [:]
@@ -94,6 +95,7 @@ public struct ContainersHarness: Sendable {
         let fh = try await service.dial(id: id, port: UInt32(port))
         let reply = message.reply()
         reply.setFileHandle(fh)
+        try? fh.close()
 
         return reply
     }
@@ -253,6 +255,7 @@ public struct ContainersHarness: Sendable {
         }
         let config = try message.processConfig()
         let stdio = message.stdio()
+        defer { XPCClient.closeHandles(stdio) }
 
         try await service.createProcess(
             id: id,
@@ -347,6 +350,7 @@ public struct ContainersHarness: Sendable {
             throw ContainerizationError(.invalidArgument, message: "container ID \(id) is not a valid container ID")
         }
         let fds = try await service.logs(id: id)
+        defer { XPCClient.closeHandles(fds) }
         let reply = message.reply()
         try reply.set(key: .logs, value: fds)
         return reply
