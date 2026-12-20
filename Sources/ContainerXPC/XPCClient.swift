@@ -137,6 +137,28 @@ extension XPCClient {
         }
     }
 
+    /// Send `message`, then close `handles`, whose descriptors `message`
+    /// carries as duplicates. The handles are closed only if the send succeeds;
+    /// if it throws, they stay open and owned by the caller.
+    @discardableResult
+    public func send(
+        _ message: XPCMessage,
+        handingOff handles: [FileHandle?],
+        responseTimeout: Duration? = nil
+    ) async throws -> XPCMessage {
+        let response = try await send(message, responseTimeout: responseTimeout)
+        Self.closeHandles(handles)
+        return response
+    }
+
+    /// Close `handles`. Closing a handle twice is a no-op, so repeated or
+    /// already-closed handles are fine.
+    public static func closeHandles(_ handles: [FileHandle?]) {
+        for handle in handles {
+            try? handle?.close()
+        }
+    }
+
     private func parseReply(_ reply: xpc_object_t) throws -> XPCMessage {
         switch xpc_get_type(reply) {
         case XPC_TYPE_ERROR:

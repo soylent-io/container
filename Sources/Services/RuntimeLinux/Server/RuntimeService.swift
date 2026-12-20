@@ -1057,6 +1057,7 @@ public actor RuntimeService {
 
             let reply = message.reply()
             reply.set(key: RuntimeKeys.fd.rawValue, value: fh)
+            try? fh.close()
             return reply
         default:
             throw ContainerizationError(

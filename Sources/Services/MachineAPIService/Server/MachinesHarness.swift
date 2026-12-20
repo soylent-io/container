@@ -156,6 +156,7 @@ public struct MachinesHarness: Sendable {
         }
 
         let fds = try await service.logs(id: id)
+        defer { XPCClient.closeHandles(fds) }
         let reply = message.reply()
         try reply.set(key: MachineKeys.logs.rawValue, value: fds)
         return reply
