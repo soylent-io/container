@@ -24,7 +24,7 @@ let releaseVersion = ProcessInfo.processInfo.environment["RELEASE_VERSION"] ?? "
 let gitCommit = ProcessInfo.processInfo.environment["GIT_COMMIT"] ?? "unspecified"
 // soylent-io forks: multi-arch builder and vminit images (see their -multiarch.N tags).
 let builderShimVersion = "0.13.3-multiarch.1"
-let scVersion = "0.60.1-multiarch.8"
+let scVersion = "0.60.1-multiarch.9"
 
 let package = Package(
     name: "container",
@@ -567,6 +567,14 @@ let package = Package(
                 "SocketForwarder",
             ],
             path: "Sources/Services/RuntimeLinux/Server"
+        ),
+        .testTarget(
+            name: "ContainerRuntimeLinuxServerTests",
+            dependencies: [
+                .product(name: "Containerization", package: "containerization"),
+                "ContainerResource",
+                "ContainerRuntimeLinuxServer",
+            ]
         ),
         .target(
             name: "ContainerRuntimeClient",
