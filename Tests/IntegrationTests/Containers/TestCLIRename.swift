@@ -62,4 +62,33 @@ struct TestCLIRename {
             #expect(try f.getContainerId(first) == first)
         }
     }
+
+    @Test func testRenamePodContainerAndGuest() async throws {
+        try await ContainerFixture.with { f in
+            let image = WarmupImage.alpine320.rawValue
+            let pod = "\(f.testID)-pod"
+            let newPod = "\(f.testID)-pod2"
+            let guest = "\(f.testID)-guest"
+            let newGuest = "\(f.testID)-guest2"
+            f.addCleanup {
+                for name in [guest, newGuest, pod, newPod] {
+                    try? f.doRemoveIfExists(name, force: true, ignoreFailure: true)
+                }
+            }
+            try f.doCreate(name: pod, image: image)
+            try f.doCreate(name: guest, image: image, networks: ["container:\(pod)"])
+
+            // The guest follows its pod container to the new name.
+            try f.run(["rename", pod, newPod]).check()
+            try f.run(["rename", guest, newGuest]).check()
+            try f.doStart(newPod)
+            try await f.waitForContainerRunning(newPod)
+            try f.doStart(newGuest)
+            try await f.waitForContainerRunning(newGuest)
+
+            let running = try f.run(["rename", newGuest, guest])
+            #expect(running.status != 0, "renaming a running guest should fail")
+            #expect(running.error.contains("must be stopped"), "stderr: \(running.error)")
+        }
+    }
 }

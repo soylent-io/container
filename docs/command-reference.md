@@ -553,7 +553,7 @@ No options.
 
 ### `container rename`
 
-Renames a stopped container. A default hostname derived from the old ID, and the aliases below it, follow the new ID.
+Renames a stopped container. A default hostname derived from the old ID, and the aliases below it, follow the new ID. Containers sharing its network (`--network container:<id>`) follow it too; they must be stopped.
 
 **Usage**
 

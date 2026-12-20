@@ -100,43 +100,25 @@ public actor ContainersService {
         }
 
         let runtimePlugins = loader.findPlugins().filter { $0.hasType(.runtime) }
+        var bundles = directories.map { dir in StoredBundle(path: dir, loaded: Result { try Self.getContainerConfiguration(at: dir) }) }
+        Self.finishInterruptedRenames(&bundles, root: root, dnsDomain: dnsDomain, log: log)
         // Containers whose network a kept container shares are kept too.
         let podIDs = Set(
-            directories.compactMap { dir -> String? in
-                guard let loaded = try? Self.getContainerConfiguration(at: dir), !(loaded.1?.autoRemove ?? false) else {
+            bundles.compactMap { bundle -> String? in
+                guard case .success(let (config, options)) = bundle.loaded, !(options?.autoRemove ?? false) else {
                     return nil
                 }
-                return loaded.0.networkContainer
+                return config.networkContainer
             })
         var results = [String: ContainerState]()
-        for dir in directories {
+        for bundle in bundles {
+            let dir = bundle.path
             do {
-                var (config, options) = try Self.getContainerConfiguration(at: dir)
-
-                // A rename moves the bundle first and writes the ID last, so a bundle whose ID differs
-                // from its directory name is a rename that was interrupted: finish it.
-                let name = dir.lastPathComponent
-                if config.id != name {
-                    log.warning(
-                        "finishing interrupted rename",
-                        metadata: [
-                            "id": "\(config.id)",
-                            "newId": "\(name)",
-                        ])
-                    let previous = root.appendingPathComponent(config.id)
-                    config = config.renamed(to: name, dnsDomain: dnsDomain)
-                    do {
-                        try Self.relocateBundle(at: dir, from: previous, configuration: config)
-                    } catch {
-                        // Keep the bundle for a later boot or for repair: the catch below would delete it.
-                        log.error(
-                            "failed to finish interrupted rename",
-                            metadata: [
-                                "path": "\(dir.path)",
-                                "error": "\(error)",
-                            ])
-                        continue
-                    }
+                let (config, options) = try bundle.loaded.get()
+                // Keep a bundle whose interrupted rename failed to finish for a later boot or for repair:
+                // the catch below would delete it.
+                guard config.id == dir.lastPathComponent else {
+                    continue
                 }
 
                 guard let plugin = runtimePlugins.first(where: { $0.name == config.runtimeHandler }) else {
@@ -1055,11 +1037,9 @@ public actor ContainersService {
         }
 
         try await self.lock.withLock(logMetadata: ["acquirer": "\(#function)", "id": "\(id)"]) { context in
-            var state = try await self.getContainerState(id: id, context: context)
-            // A bootstrapped container has a runtime client but stays stopped until its init process starts.
-            guard state.snapshot.status == .stopped, state.client == nil else {
-                throw ContainerizationError(.invalidState, message: "container \(id) must be stopped to be renamed")
-            }
+            let state = try await self.getContainerState(id: id, context: context)
+            let guests = await self.guests(of: id)
+            try Self.checkRenamable(state, guests: guests)
             if let plugin = state.snapshot.configuration.labels[ResourceLabelKeys.plugin] {
                 throw ContainerizationError(.invalidArgument, message: "container \(id) is managed by plugin \(plugin) and can not be renamed")
             }
@@ -1073,18 +1053,21 @@ public actor ContainersService {
 
             let path = self.containerRoot.appendingPathComponent(id)
             let newPath = self.containerRoot.appendingPathComponent(newId)
+            let previousGuests = guests.map {
+                GuestBundle(path: self.containerRoot.appendingPathComponent($0.snapshot.id), configuration: $0.snapshot.configuration)
+            }
+            let renamedGuests = previousGuests.map { $0.sharingNetwork(of: newId) }
             try FileManager.default.moveItem(at: path, to: newPath)
             do {
-                try Self.relocateBundle(at: newPath, from: path, configuration: config)
+                try Self.finishRename(at: newPath, from: path, configuration: config, guests: renamedGuests)
             } catch {
                 do {
+                    try Self.store(previousGuests)
                     try FileManager.default.moveItem(at: newPath, to: path)
                 } catch let rollbackError {
                     // The bundle stays under the new ID, where the next boot finishes the rename if this can't.
-                    try? Self.relocateBundle(at: newPath, from: path, configuration: config)
-                    state.snapshot.configuration = config
-                    await self.setContainerState(id, nil, context: context)
-                    await self.setContainerState(newId, state, context: context)
+                    try? Self.finishRename(at: newPath, from: path, configuration: config, guests: renamedGuests)
+                    await self.commitRename(state, guests: guests, configuration: config, context: context)
                     self.log.error(
                         "failed to roll back container rename",
                         metadata: [
@@ -1108,9 +1091,118 @@ public actor ContainersService {
                 throw error
             }
 
-            state.snapshot.configuration = config
-            await self.setContainerState(id, nil, context: context)
-            await self.setContainerState(newId, state, context: context)
+            await self.commitRename(state, guests: guests, configuration: config, context: context)
+        }
+    }
+
+    /// Fails unless the container of `state` and the containers sharing its network (`guests`) are stopped.
+    static func checkRenamable(_ state: ContainerState, guests: [ContainerState]) throws {
+        // A bootstrapped container has a runtime client but stays stopped until its init process starts.
+        func stopped(_ state: ContainerState) -> Bool {
+            state.snapshot.status == .stopped && state.client == nil
+        }
+        let id = state.snapshot.id
+        guard stopped(state) else {
+            throw ContainerizationError(.invalidState, message: "container \(id) must be stopped to be renamed")
+        }
+        // Guests run in the VM of `id`, so they normally stop with it; one being bootstrapped may not have yet.
+        let active = guests.filter { !stopped($0) }
+        guard active.isEmpty else {
+            throw ContainerizationError(
+                .invalidState, message: "container \(id) can not be renamed: containers \(Self.ids(active)) share its network and must be stopped")
+        }
+    }
+
+    /// The bundle of a container sharing the network of another container, and the configuration to store in it.
+    struct GuestBundle {
+        let path: URL
+        let configuration: ContainerConfiguration
+
+        /// The bundle with its configuration pointed at the container `id`.
+        func sharingNetwork(of id: String) -> GuestBundle {
+            var configuration = self.configuration
+            configuration.networkContainer = id
+            return GuestBundle(path: path, configuration: configuration)
+        }
+    }
+
+    /// A bundle directory read at boot, and what was loaded from it.
+    struct StoredBundle {
+        let path: URL
+        var loaded: Result<(ContainerConfiguration, ContainerCreateOptions?), any Error>
+    }
+
+    /// Stores the configuration of each of `guests` in its bundle.
+    static func store(_ guests: [GuestBundle]) throws {
+        for guest in guests {
+            // Relocating a bundle onto itself only stores the configuration.
+            try Self.relocateBundle(at: guest.path, from: guest.path, configuration: guest.configuration)
+        }
+    }
+
+    /// Stores `guests` and then relocates the bundle moved to `path` from `previousPath`.
+    ///
+    /// `relocateBundle` writes the bundle's ID last, so until it is written `loadAtBoot` sees an
+    /// interrupted rename and finishes it, guests included.
+    static func finishRename(at path: URL, from previousPath: URL, configuration: ContainerConfiguration, guests: [GuestBundle]) throws {
+        try Self.store(guests)
+        try Self.relocateBundle(at: path, from: previousPath, configuration: configuration)
+    }
+
+    /// Moves the state of a renamed container to the ID of `configuration` and points `guests` at it.
+    private func commitRename(
+        _ state: ContainerState, guests: [ContainerState], configuration: ContainerConfiguration, context: AsyncLock.Context
+    ) async {
+        var state = state
+        let id = state.snapshot.id
+        state.snapshot.configuration = configuration
+        await self.setContainerState(id, nil, context: context)
+        await self.setContainerState(configuration.id, state, context: context)
+        for var guest in guests {
+            guest.snapshot.configuration.networkContainer = configuration.id
+            await self.setContainerState(guest.snapshot.id, guest, context: context)
+        }
+    }
+
+    /// Finishes renames that were interrupted: bundles whose ID differs from their directory name.
+    ///
+    /// Containers sharing the network of a renamed container are pointed at its new ID before the
+    /// bundle's ID is written, so a failure here leaves the rename for the next boot. `bundles` is
+    /// updated with what was written.
+    static func finishInterruptedRenames(_ bundles: inout [StoredBundle], root: URL, dnsDomain: String?, log: Logger) {
+        for index in bundles.indices {
+            let dir = bundles[index].path
+            let newId = dir.lastPathComponent
+            guard case .success(let (config, options)) = bundles[index].loaded, config.id != newId else {
+                continue
+            }
+            log.warning(
+                "finishing interrupted rename",
+                metadata: [
+                    "id": "\(config.id)",
+                    "newId": "\(newId)",
+                ])
+            do {
+                for guestIndex in bundles.indices {
+                    guard guestIndex != index, case .success(let (guest, guestOptions)) = bundles[guestIndex].loaded, guest.networkContainer == config.id
+                    else {
+                        continue
+                    }
+                    let renamed = GuestBundle(path: bundles[guestIndex].path, configuration: guest).sharingNetwork(of: newId)
+                    try Self.store([renamed])
+                    bundles[guestIndex].loaded = .success((renamed.configuration, guestOptions))
+                }
+                let renamed = config.renamed(to: newId, dnsDomain: dnsDomain)
+                try Self.relocateBundle(at: dir, from: root.appendingPathComponent(config.id), configuration: renamed)
+                bundles[index].loaded = .success((renamed, options))
+            } catch {
+                log.error(
+                    "failed to finish interrupted rename",
+                    metadata: [
+                        "path": "\(dir.path)",
+                        "error": "\(error)",
+                    ])
+            }
         }
     }
 

@@ -15,6 +15,7 @@
 //===----------------------------------------------------------------------===//
 
 import Containerization
+import ContainerizationExtras
 import Foundation
 import Testing
 
@@ -69,6 +70,20 @@ struct ContainerConfigurationRenameTests {
         #expect(renamed.networks.first?.network == "net0")
         #expect(options.mtu == 1280)
         #expect(options.aliases == ["db.test", ".api.test", "v1.api.test", "web.test.example"])
+    }
+
+    @Test
+    func requestedAddressesAreKept() throws {
+        var original = makeTestConfiguration(id: "web")
+        let ipv4 = try IPv4Address("192.168.64.50")
+        let ipv6 = try IPv6Address("fd00:70::50")
+        original.networks = [
+            AttachmentConfiguration(network: "net0", options: AttachmentOptions(hostname: "web.test.", ipv4Address: ipv4, ipv6Address: ipv6))
+        ]
+        let options = try #require(original.renamed(to: "api", dnsDomain: "test").networks.first).options
+        #expect(options.hostname == "api.test.")
+        #expect(options.ipv4Address == ipv4)
+        #expect(options.ipv6Address == ipv6)
     }
 }
 

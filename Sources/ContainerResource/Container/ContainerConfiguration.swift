@@ -219,7 +219,9 @@ extension ContainerConfiguration {
             }
             return AttachmentConfiguration(
                 network: attachment.network,
-                options: AttachmentOptions(hostname: hostname, macAddress: options.macAddress, mtu: options.mtu, aliases: aliases)
+                options: AttachmentOptions(
+                    hostname: hostname, macAddress: options.macAddress, mtu: options.mtu, aliases: aliases,
+                    ipv4Address: options.ipv4Address, ipv6Address: options.ipv6Address)
             )
         }
         return config
