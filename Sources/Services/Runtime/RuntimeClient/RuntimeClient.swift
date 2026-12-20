@@ -77,6 +77,8 @@ public struct RuntimeClient: Sendable {
 
 // Runtime Methods
 extension RuntimeClient {
+    /// Bootstrap the container. `stdio` is closed only if the request succeeds;
+    /// see `XPCClient.send(_:handingOff:)`.
     public func bootstrap(
         stdio: [FileHandle?],
         networkBootstrapInfos: [NetworkBootstrapInfo],
@@ -106,7 +108,7 @@ extension RuntimeClient {
 
             let infosData = try JSONEncoder().encode(networkBootstrapInfos)
             request.set(key: RuntimeKeys.networkBootstrapInfos.rawValue, value: infosData)
-            try await self.client.send(request)
+            try await self.client.send(request, handingOff: stdio)
         } catch {
             throw ContainerizationError(
                 .internalError,
@@ -131,6 +133,8 @@ extension RuntimeClient {
         return try response.sandboxSnapshot()
     }
 
+    /// Create a process. `stdio` is closed only if the request succeeds; see
+    /// `XPCClient.send(_:handingOff:)`.
     public func createProcess(_ id: String, config: ProcessConfiguration, stdio: [FileHandle?]) async throws {
         let request = XPCMessage(route: RuntimeRoutes.createProcess.rawValue)
         request.set(key: RuntimeKeys.id.rawValue, value: id)
@@ -154,7 +158,7 @@ extension RuntimeClient {
         }
 
         do {
-            try await self.client.send(request)
+            try await self.client.send(request, handingOff: stdio)
         } catch {
             throw ContainerizationError(
                 .internalError,

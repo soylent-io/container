@@ -36,6 +36,10 @@ public struct ContainerClient: Sendable {
         self.xpcClient = XPCClient(service: Self.serviceIdentifier)
     }
 
+    init(xpcClient: XPCClient) {
+        self.xpcClient = xpcClient
+    }
+
     @discardableResult
     private func xpcSend(
         message: XPCMessage,
@@ -120,6 +124,7 @@ public struct ContainerClient: Sendable {
     }
 
     /// Bootstrap the container's init process.
+    /// `stdio` is closed only if the request succeeds; see `XPCClient.send(_:handingOff:)`.
     public func bootstrap(
         id: String,
         stdio: [FileHandle?],
@@ -148,7 +153,7 @@ public struct ContainerClient: Sendable {
             request.set(key: .dynamicEnv, value: dynamicEnv)
 
             request.set(key: .id, value: id)
-            try await xpcClient.send(request)
+            try await xpcClient.send(request, handingOff: stdio)
             return ClientProcessImpl(containerId: id, xpcClient: xpcClient)
         } catch {
             throw ContainerizationError(
@@ -223,6 +228,7 @@ public struct ContainerClient: Sendable {
 
     /// Create a new process inside a running container.
     /// The process is in a created state and must still be started.
+    /// `stdio` is closed only if the request succeeds; see `XPCClient.send(_:handingOff:)`.
     public func createProcess(
         containerId: String,
         processId: String,
@@ -253,7 +259,7 @@ public struct ContainerClient: Sendable {
                 }
             }
 
-            try await xpcClient.send(request)
+            try await xpcClient.send(request, handingOff: stdio)
             return ClientProcessImpl(containerId: containerId, processId: processId, xpcClient: xpcClient)
         } catch {
             throw ContainerizationError(
