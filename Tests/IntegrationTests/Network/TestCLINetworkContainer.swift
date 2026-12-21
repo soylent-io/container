@@ -37,9 +37,7 @@ struct TestCLINetworkContainer {
                 name: guest, args: ["--network", "container:\(pod)"], autoRemove: false, waitUntilRunning: true)
 
             // The guest sees the pod container's listening socket and has its address.
-            let tcp = try f.doExec(guest, cmd: ["cat", "/proc/net/tcp", "/proc/net/tcp6"])
-            let listening = tcp.split(separator: "\n").contains { $0.contains(":1E61 ") && $0.contains(" 0A ") }
-            #expect(listening, "guest should see the pod's listener: \(tcp)")
+            #expect(try Self.seesListener(f, guest), "guest should see the pod's listener")
             let podAddress = try #require(f.inspectContainer(pod).networks.first).ipv4Address.address
             let guestAddresses = try f.doExec(guest, cmd: ["ip", "-4", "addr"])
             #expect(guestAddresses.contains("\(podAddress)"))
@@ -52,10 +50,45 @@ struct TestCLINetworkContainer {
             #expect(try f.getContainerStatus(pod) == "stopped")
             try Self.expectRunsOnNetwork(f, guest, address: "\(podAddress)")
 
-            // The pod container can't start again while the guest runs in its VM, and can once it stops.
-            let start = try f.run(["start", pod])
-            #expect(start.status != 0)
-            #expect(start.error.contains("still run in its VM"), "\(start.error)")
+            // The pod container starts again in the VM the guest runs in: the guest sees its listener again.
+            try f.doStart(pod)
+            try await f.waitForContainerRunning(pod)
+            try await f.retry(attempts: 30) { try Self.seesListener(f, guest) }
+        }
+    }
+
+    @Test func testGuestRestartsInPod() async throws {
+        try await Self.withPodAndGuest { f, pod, guest, podAddress in
+            try f.doStop(guest)
+            #expect(try f.getContainerStatus(guest) == "stopped")
+            #expect(try f.getContainerStatus(pod) == "running")
+
+            // The stopped guest starts again in the running pod's VM, more than once.
+            for _ in 0..<2 {
+                try f.doStart(guest)
+                try await f.waitForContainerRunning(guest)
+                try Self.expectRunsOnNetwork(f, guest, address: podAddress)
+                try f.doStop(guest)
+            }
+        }
+    }
+
+    @Test func testPodRestartsWhileGuestRuns() async throws {
+        try await Self.withPodAndGuest { f, pod, guest, podAddress in
+            // The pod container stops and starts again, twice, while the guest keeps running in its VM.
+            for _ in 0..<2 {
+                try f.doStop(pod)
+                try Self.expectRunsOnNetwork(f, guest, address: podAddress)
+                try f.doStart(pod)
+                try await f.waitForContainerRunning(pod)
+                #expect(try #require(f.inspectContainer(pod).networks.first).ipv4Address.address.description == podAddress)
+                try Self.expectRunsOnNetwork(f, pod, address: podAddress)
+                try Self.expectRunsOnNetwork(f, guest, address: podAddress)
+            }
+
+            // Once both stop, the VM goes, and the pod container starts in a new one.
+            try f.doStop(pod)
+            try Self.expectRunsOnNetwork(f, guest, address: podAddress)
             try f.doStop(guest)
             try f.doStart(pod)
             try await f.waitForContainerRunning(pod)
@@ -126,10 +159,16 @@ struct TestCLINetworkContainer {
         }
     }
 
-    /// Expects `guest` to run and to have `address`.
-    private static func expectRunsOnNetwork(_ f: ContainerFixture, _ guest: String, address: String) throws {
-        #expect(try f.getContainerStatus(guest) == "running")
-        let addresses = try f.doExec(guest, cmd: ["ip", "-4", "addr"])
+    /// Whether `guest` sees a socket listening on port 7777 (0x1E61 in /proc/net/tcp).
+    private static func seesListener(_ f: ContainerFixture, _ guest: String) throws -> Bool {
+        let tcp = try f.doExec(guest, cmd: ["cat", "/proc/net/tcp", "/proc/net/tcp6"])
+        return tcp.split(separator: "\n").contains { $0.contains(":1E61 ") && $0.contains(" 0A ") }
+    }
+
+    /// Expects `container` to run and to have `address`.
+    private static func expectRunsOnNetwork(_ f: ContainerFixture, _ container: String, address: String) throws {
+        #expect(try f.getContainerStatus(container) == "running")
+        let addresses = try f.doExec(container, cmd: ["ip", "-4", "addr"])
         #expect(addresses.contains(address), "\(addresses)")
     }
 

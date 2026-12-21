@@ -67,6 +67,8 @@ public actor RuntimeService {
     private var activeGuests: Set<String> = []
     /// Whether this service's pod VM was created and not stopped yet.
     private var podLive = false
+    /// Counts the starts of this service's container in its pod, so a late exit of an earlier one is ignored.
+    private var run = 0
 
     private static let sshAuthSocketGuestPath = "/var/host-services/ssh-auth.sock"
     private static let sshAuthSocketEnvVar = "SSH_AUTH_SOCK"
@@ -129,7 +131,8 @@ public actor RuntimeService {
         self.host = host
     }
 
-    /// Whether the container stopped or the client shut this service down, so it can't be bootstrapped again.
+    /// Whether the container stopped or the client shut this service down. Only the pod's owner can be
+    /// bootstrapped again: the API server does so while containers sharing its network run in its VM.
     public var isFinished: Bool { self.state == .stopped || self.state == .shuttingDown }
 
     /// Returns an endpoint from an anonymous xpc connection.
@@ -168,6 +171,17 @@ public actor RuntimeService {
         }
 
         return try await self.lock.withLock { _ in
+            if self.host == nil, await self.isFinished {
+                if await self.podLive {
+                    try await self.rejoinPod(message: message)
+                    return message.reply()
+                }
+                // The containers sharing its network stopped, and the VM with them, since the API
+                // server chose to start it in their VM: start it in a new one.
+                let id = try ContainerResource.Bundle(path: self.root).configuration.id
+                await self.startNewRun(id: id)
+                await self.setState(.created)
+            }
             guard await self.state == .created else {
                 throw ContainerizationError(
                     .invalidState,
@@ -348,7 +362,7 @@ public actor RuntimeService {
                 await self.setPodLive(true)
 
                 try await self.initializeWaiters(for: id)
-                try await self.monitor.registerProcess(id: config.id, onExit: self.onContainerExit)
+                try await self.registerExitHandler(id: config.id)
                 if !podInterfaces.isEmpty {
                     try await self.startSocketForwarders(attachment: attachments[0], publishedPorts: config.publishedPorts)
                 }
@@ -1546,10 +1560,22 @@ public actor RuntimeService {
         log.info("closed forwarders")
     }
 
-    private func onContainerExit(id: String, exitStatus: ExitStatus) async throws {
+    /// Registers the exit handler of this service's container for its current run.
+    private func registerExitHandler(id: String) async throws {
+        let run = self.run
+        try await self.monitor.registerProcess(id: id) { [self] id, exitStatus in
+            try await self.onContainerExit(id: id, exitStatus: exitStatus, run: run)
+        }
+    }
+
+    private func onContainerExit(id: String, exitStatus: ExitStatus, run: Int) async throws {
         self.log.info("init process exited", metadata: ["status": "\(exitStatus)"])
 
         try await self.lock.withLock { [self] _ in
+            // An earlier run's exit, handled late, must not stop the container started since.
+            guard await self.run == run else {
+                return
+            }
             let ctrInfo = try await getContainer()
 
             switch await self.state {
@@ -1685,8 +1711,59 @@ public actor RuntimeService {
         configuration: @escaping @Sendable (inout LinuxPod.ContainerConfiguration) throws -> Void
     ) async throws {
         try await self.lock.withLock { [self] _ in
-            try await self.podContext().pod.addContainer(id, rootfs: rootfs, configuration: configuration)
+            try await Self.addAgain(id, to: try await self.podContext().pod, rootfs: rootfs, configuration: configuration)
             await self.guestAdded(id)
+        }
+    }
+
+    /// Adds container `id` to `pod`, first removing the one an earlier run left there stopped.
+    private static func addAgain(
+        _ id: String,
+        to pod: LinuxPod,
+        rootfs: Containerization.Mount,
+        configuration: @escaping @Sendable (inout LinuxPod.ContainerConfiguration) throws -> Void
+    ) async throws {
+        do {
+            try await pod.removeContainer(id)
+        } catch let error as ContainerizationError where error.code == .notFound {
+            // Not in the pod.
+        }
+        try await pod.addContainer(id, rootfs: rootfs, configuration: configuration)
+    }
+
+    /// Drops what the container's earlier run left, before it starts again in this service.
+    private func startNewRun(id: String) async {
+        self.processes = [:]
+        self.waiters[id] = nil
+        self.memoryLimit = nil
+        self.run += 1
+        await self.monitor.stopTracking(id: id)
+    }
+
+    /// Adds this service's container to its pod again: its VM kept running the containers sharing its
+    /// network since it stopped. Its network and published ports are those it had. The caller holds `lock`.
+    private func rejoinPod(message: XPCMessage) async throws {
+        guard let previous = self.container else {
+            throw ContainerizationError(.invalidState, message: "the container never ran in its VM")
+        }
+        let bundle = ContainerResource.Bundle(path: self.root)
+        try bundle.createLogFile()
+        var config = try bundle.configuration
+        // The nameservers bootstrap picked from the network the VM still has.
+        config.dns = previous.config.dns
+
+        await self.startNewRun(id: config.id)
+
+        let pod = previous.container.pod
+        try await self.joinPod(
+            pod, attachments: previous.attachments, bundle: bundle, config: config, dynamicEnv: try message.dynamicEnv(), message: message
+        ) { id, rootfs, configuration in
+            try await Self.addAgain(id, to: pod, rootfs: rootfs, configuration: configuration)
+        } whenAdded: {
+            if let attachment = previous.attachments.first {
+                try await self.startSocketForwarders(attachment: attachment, publishedPorts: config.publishedPorts)
+            }
+            await self.restoreMemoryCeiling(reason: "container restarted")
         }
     }
 
@@ -1738,12 +1815,31 @@ public actor RuntimeService {
                 options: dns.options
             )
         }
+        try await self.joinPod(
+            context.pod, attachments: context.attachments, bundle: bundle, config: config, dynamicEnv: dynamicEnv, message: message
+        ) { id, rootfs, configuration in
+            try await host.addGuest(id, rootfs: rootfs, configuration: configuration)
+        }
+    }
+
+    /// Boots this service's container in the running `pod`, on its network `attachments`. `add` adds the
+    /// container to the pod; `whenAdded` runs before it counts as booted.
+    private func joinPod(
+        _ pod: LinuxPod,
+        attachments: [Attachment],
+        bundle: ContainerResource.Bundle,
+        config: ContainerConfiguration,
+        dynamicEnv: [String: String],
+        message: XPCMessage,
+        add: (String, Containerization.Mount, @escaping @Sendable (inout LinuxPod.ContainerConfiguration) throws -> Void) async throws -> Void,
+        whenAdded: () async throws -> Void = {}
+    ) async throws {
         let (stdin, stdout, stderr) = try Self.initProcessIO(message: message, bundle: bundle, config: config)
 
         let id = config.id
         do {
-            try await host.addGuest(id, rootfs: try bundle.containerRootfs.asMount) { [config] czConfig in
-                try Self.configureContainer(czConfig: &czConfig, config: config, dynamicEnv: dynamicEnv, log: self.log)
+            try await add(id, try bundle.containerRootfs.asMount) { [config, log = self.log] czConfig in
+                try Self.configureContainer(czConfig: &czConfig, config: config, dynamicEnv: dynamicEnv, log: log)
                 czConfig.process.stdout = stdout
                 czConfig.process.stderr = stderr
                 czConfig.process.stdin = stdin
@@ -1756,16 +1852,17 @@ public actor RuntimeService {
         }
 
         let ctrInfo = ContainerInfo(
-            container: PodContainer(pod: context.pod, id: id),
+            container: PodContainer(pod: pod, id: id),
             config: config,
-            attachments: context.attachments,
+            attachments: attachments,
             bundle: bundle,
             io: (in: stdin, out: stdout, err: stderr)
         )
         self.setContainer(ctrInfo)
         do {
             try self.initializeWaiters(for: id)
-            try await self.monitor.registerProcess(id: id, onExit: self.onContainerExit)
+            try await self.registerExitHandler(id: id)
+            try await whenAdded()
             self.setState(.booted)
         } catch {
             try? await self.cleanUpContainer(containerInfo: ctrInfo)

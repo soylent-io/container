@@ -132,6 +132,9 @@ public actor ContainersService {
                             "id": "\(config.id)"
                         ])
 
+                    // deregisterRuntimeHelpers normally has; not if it failed to list them.
+                    let label = Self.fullLaunchdServiceLabel(runtimeName: config.runtimeHandler, instanceId: config.id)
+                    try? ServiceManager.deregister(fullServiceLabel: label)
                     await Self.deleteBundle(at: dir, configuration: config, plugins: [plugin], log: log)
                     continue
                 }
@@ -286,8 +289,8 @@ public actor ContainersService {
     /// A deleted container whose VM still runs containers sharing its network.
     struct RetiredPod {
         let configuration: ContainerConfiguration
-        /// Its bundle, which the VM runs from; `nil` if it couldn't be kept.
-        let bundle: URL?
+        /// Its bundle, which the VM runs from.
+        let bundle: URL
     }
 
     /// The snapshots of `containers` and, as stopped, of the `retired` pods.
@@ -353,12 +356,7 @@ public actor ContainersService {
         }
 
         try await self.lock.withLock(logMetadata: ["acquirer": "\(#function)", "id": "\(configuration.id)"]) { context in
-            guard await self.containers[configuration.id] == nil else {
-                throw ContainerizationError(
-                    .exists,
-                    message: "container already exists: \(configuration.id)"
-                )
-            }
+            try await self.checkIDFree(configuration.id)
 
             try AttachmentNameValidator.validate(networks: configuration.networks, existing: await self.attachments(excluding: nil))
             if let networkContainer = configuration.networkContainer {
@@ -462,13 +460,6 @@ public actor ContainersService {
             if state.client != nil {
                 return
             }
-            // Guests only start in a running container: these run in its VM from before it stopped.
-            let active = await self.activeGuests(of: id)
-            if !active.isEmpty {
-                throw ContainerizationError(
-                    .invalidState,
-                    message: "container \(id) can not start while containers \(Self.ids(active)) sharing its network still run in its VM")
-            }
 
             let path = self.containerRoot.appendingPathComponent(id)
             let (config, _) = try Self.getContainerConfiguration(at: path)
@@ -486,6 +477,14 @@ public actor ContainersService {
                     throw ContainerizationError(.internalError, message: "failed to get plugin for network \(n.network)")
                 }
                 networkBootstrapInfos.append(NetworkBootstrapInfo(plugin: plugin))
+            }
+
+            if !(await self.activeGuests(of: id).isEmpty) {
+                // Containers sharing its network still run in its VM, whose helper starts it there again,
+                // or in a new VM if they stopped since.
+                try await self.bootstrapInRunningHelper(
+                    id: id, guest: nil, networkBootstrapInfos: networkBootstrapInfos, stdio: stdio, dynamicEnv: dynamicEnv, state: state, context: context)
+                return
             }
 
             do {
@@ -1092,9 +1091,7 @@ public actor ContainersService {
             if let plugin = state.snapshot.configuration.labels[ResourceLabelKeys.plugin] {
                 throw ContainerizationError(.invalidArgument, message: "container \(id) is managed by plugin \(plugin) and can not be renamed")
             }
-            guard await self.containers[newId] == nil else {
-                throw ContainerizationError(.exists, message: "container already exists: \(newId)")
-            }
+            try await self.checkIDFree(newId)
 
             let previous = state.snapshot.configuration
             let config = previous.renamed(to: newId, dnsDomain: self.containerSystemConfig.dns.domain)
@@ -1414,8 +1411,8 @@ public actor ContainersService {
                     "error": "\(error)",
                 ])
         }
-        if let retired = self.retiredPods.removeValue(forKey: id), let bundle = retired.bundle {
-            await Self.deleteBundle(at: bundle, configuration: retired.configuration, plugins: self.runtimePlugins, log: self.log)
+        if let retired = self.retiredPods.removeValue(forKey: id) {
+            await Self.deleteBundle(at: retired.bundle, configuration: retired.configuration, plugins: self.runtimePlugins, log: self.log)
         }
     }
 
@@ -1458,22 +1455,37 @@ public actor ContainersService {
         }
         // The container holding `podID` may not be the one this container was checked against at create time.
         try await self.validateNetworkContainer(podID, for: state.snapshot.configuration)
+        try await self.bootstrapInRunningHelper(
+            id: id, guest: (pod: podID, root: path), networkBootstrapInfos: [], stdio: stdio, dynamicEnv: dynamicEnv, state: state, context: context)
+    }
+
+    /// Bootstraps container `id` in a runtime helper that already runs a VM: the helper of `guest.pod`,
+    /// else the container's own.
+    private func bootstrapInRunningHelper(
+        id: String,
+        guest: (pod: String, root: URL)?,
+        networkBootstrapInfos: [NetworkBootstrapInfo],
+        stdio: [FileHandle?],
+        dynamicEnv: [String: String],
+        state: ContainerState,
+        context: AsyncLock.Context
+    ) async throws {
         var state = state
         var runtimeClient: RuntimeClient?
         do {
             let client = try await RuntimeClient.create(
                 id: id,
                 runtime: state.snapshot.configuration.runtimeHandler,
-                guest: (pod: podID, root: path)
+                guest: guest
             )
             runtimeClient = client
-            try await client.bootstrap(stdio: stdio, networkBootstrapInfos: [], dynamicEnv: dynamicEnv)
+            try await client.bootstrap(stdio: stdio, networkBootstrapInfos: networkBootstrapInfos, dynamicEnv: dynamicEnv)
             try await self.exitMonitor.registerProcess(id: id, onExit: self.handleContainerExit)
             state.client = client
             await self.setContainerState(id, state, context: context)
         } catch {
             await self.exitMonitor.stopTracking(id: id)
-            // Take the guest back out of the pod.
+            // Take the container back out of the VM, which keeps running the others.
             try? await runtimeClient?.stop(options: .default)
             try? await runtimeClient?.shutdown()
             throw error
@@ -1487,6 +1499,19 @@ public actor ContainersService {
         guard activeGuests.isEmpty else {
             throw ContainerizationError(
                 .unsupported, message: "container \(id) can not \(operation): containers \(Self.ids(activeGuests)) share its network")
+        }
+    }
+
+    /// Fails if a container `id` exists, or was deleted while its VM still runs containers sharing its
+    /// network: they would count as sharing the network of a new container `id`, whose runtime helper
+    /// label is still that VM's.
+    private func checkIDFree(_ id: String) throws {
+        guard self.containers[id] == nil else {
+            throw ContainerizationError(.exists, message: "container already exists: \(id)")
+        }
+        guard self.retiredPods[id] == nil else {
+            throw ContainerizationError(
+                .exists, message: "container already exists: \(id) was deleted, but its VM still runs containers sharing its network")
         }
     }
 
@@ -1555,9 +1580,20 @@ public actor ContainersService {
         // Only try to deregister service if we have a valid config
         // TODO: Change this so we don't have to reread the config
         // possibly store the container ID to service label mapping
-        let wasActive = self.containers.removeValue(forKey: id)?.client != nil
+        let client = self.containers.removeValue(forKey: id)?.client
+        let wasActive = client != nil
+        if let client {
+            // Bootstrapped and not started: a VM other containers keep running holds it until it stops.
+            try? await client.stop(options: .default)
+            try? await client.shutdown()
+        }
         if let config {
             await self.releaseHelper(of: config, wasActive: wasActive)
+            if config.networkContainer == nil, self.activeGuests(of: id).isEmpty {
+                // In case an earlier deregistration failed: the label would keep the ID from starting again.
+                let label = Self.fullLaunchdServiceLabel(runtimeName: config.runtimeHandler, instanceId: id)
+                try? ServiceManager.deregister(fullServiceLabel: label)
+            }
         }
 
         // The helper runs the VM from the bundle until containers sharing its network stop. A container
@@ -1570,8 +1606,10 @@ public actor ContainersService {
                 self.retiredPods[id] = RetiredPod(configuration: config, bundle: retired)
                 return
             } catch {
-                self.retiredPods[id] = RetiredPod(configuration: config, bundle: nil)
+                // Left in place for the VM, and deleted with it. Until then a restarted API server lists it again.
+                self.retiredPods[id] = RetiredPod(configuration: config, bundle: path)
                 self.log.warning("failed to retire bundle of container", metadata: ["id": "\(id)", "error": "\(error)"])
+                return
             }
         }
         await Self.deleteBundle(at: path, configuration: config, plugins: self.runtimePlugins, log: self.log)
