@@ -221,12 +221,13 @@ final public class VminitConfig: Codable, Sendable {
 
 final public class KernelConfig: Codable, Sendable {
     // Virtualization.framework boots the uncompressed image on arm64 and only
-    // the bzImage (vmlinuz) on x86_64.
+    // the bzImage (vmlinuz) on x86_64. The x86_64 kernel is the
+    // containerization fork's own build.
     #if arch(x86_64)
-    public static let defaultBinaryPath = "opt/kata/share/kata-containers/vmlinuz-6.18.56-208-debug"
+    public static let defaultBinaryPath = "vmlinuz-6.18.67-cz-0.60.1-multiarch.11"
     public static let defaultURL: URL =
-        URL(string: "https://github.com/kata-containers/kata-containers/releases/download/4.3.1/kata-static-4.3.1-amd64.tar.zst")!
-    public static let defaultDigest = "sha256:1463a2b86845f4d3d8e87f2f764ec59856fc0fee3520967a79ade32762be2e97"
+        URL(string: "https://github.com/soylent-io/containerization/releases/download/0.60.1-multiarch.11/kernel-6.18.67-cz-0.60.1-multiarch.11-x86_64.tar.zst")!
+    public static let defaultDigest = "sha256:40bf39f5bfd73e626deb1120276358af65357a9533a5a724bbb94cd675eb6bb4"
     #else
     public static let defaultBinaryPath = "opt/kata/share/kata-containers/vmlinux-6.18.56-208-debug"
     public static let defaultURL: URL =

@@ -29,7 +29,7 @@ fork, whose `README.x86_64.md` and `openspec/reference/intel-host/` hold the det
 
 | | Apple silicon | Intel |
 |---|---|---|
-| Default kernel | kata 4.3.1 arm64, `vmlinux-6.18.56-208-debug` | kata 4.3.1 amd64, `vmlinuz-6.18.56-208-debug` (bzImage) |
+| Default kernel | kata 4.3.1 arm64, `vmlinux-6.18.56-208-debug` | the containerization fork's own build, `vmlinuz-6.18.67-cz-0.60.1-multiarch.11` (bzImage) |
 | Containers | `linux/arm64`; `linux/amd64` with Rosetta | `linux/amd64` only |
 | `container build` | arm64; amd64 with Rosetta | amd64; other platforms (`--arch arm64`) with QEMU, slower |
 | `[build] rosetta` | `true` | `false`; Rosetta does not exist on Intel |
