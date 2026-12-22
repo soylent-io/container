@@ -342,12 +342,16 @@ container unpause [--debug] <container-ids> ...
 
 ### `container update`
 
-Changes the memory limit of running containers, up to the memory they were started with. The VM's memory balloon asks the guest for the memory above the limit, and the guest gives it back as it can; a container sharing another container's network only gets the limit. Whether macOS then frees that memory depends on Virtualization.framework. Lowering the limit below what the container uses makes the kernel reclaim memory and, if it can't, kill processes in the container. The change lasts until the container stops.
+Changes the memory limit of running containers, or the mounts of stopped containers.
+
+`--memory` changes the memory limit of running containers, up to the memory they were started with. The VM's memory balloon asks the guest for the memory above the limit, and the guest gives it back as it can; a container sharing another container's network only gets the limit. Whether macOS then frees that memory depends on Virtualization.framework. Lowering the limit below what the container uses makes the kernel reclaim memory and, if it can't, kill processes in the container. The change lasts until the container stops.
+
+`--volume`, `--mount` and `--tmpfs` add mounts to stopped containers, as they do for `container create`; a mount replaces the mounts at the same destination. `--mount-rm` removes the mounts at a destination. The containers keep their IDs, root filesystems and the containers sharing their network, and use the new mounts from their next start, whether they ran before or not. A container sharing another container's network starts in a running VM, so it can't get volume mounts, only directory, file and tmpfs mounts. If the update fails, the anonymous volumes it created are deleted. Running, paused and starting containers are refused. `--memory` can't be combined with mount options.
 
 **Usage**
 
 ```bash
-container update --memory <memory> [--debug] <container-ids> ...
+container update [--memory <memory>] [--mount <mount> ...] [--mount-rm <path> ...] [--tmpfs <tmpfs> ...] [--volume <volume> ...] [--debug] <container-ids> ...
 ```
 
 **Arguments**
@@ -357,6 +361,17 @@ container update --memory <memory> [--debug] <container-ids> ...
 **Options**
 
 *   `-m, --memory <memory>`: Memory limit, with an optional K, M, G, T, or P suffix
+*   `--mount <mount>`: Add a mount to the container (format: type=<>,source=<>,target=<>,readonly)
+*   `--mount-rm <path>`: Remove the mounts at a destination in the container
+*   `--tmpfs <tmpfs>`: Add a tmpfs mount to the container at the given path
+*   `-v, --volume <volume>`: Bind mount a volume into the container
+
+**Examples**
+
+```bash
+# replace the mount at /etc/app.conf and drop the one at /data of a stopped container
+container update -v ~/app.conf:/etc/app.conf --mount-rm /data my-container
+```
 
 ### `container delete (rm)`
 

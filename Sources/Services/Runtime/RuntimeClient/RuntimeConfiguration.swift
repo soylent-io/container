@@ -29,7 +29,7 @@ public struct RuntimeConfiguration: Codable, Sendable {
     // These should be encoded into the opaque `runtimeData` field by the CLI.
     public let initialFilesystem: Filesystem
     public let kernel: Kernel
-    public let containerConfiguration: ContainerConfiguration?
+    public var containerConfiguration: ContainerConfiguration?
     public let containerRootFilesystem: Filesystem?
     public let options: ContainerCreateOptions?
     public let runtimeData: Data?
@@ -94,6 +94,11 @@ public struct RuntimeConfiguration: Codable, Sendable {
             try? FileDescriptorOps.unlinkRecursive(root, filename: name)
             throw error
         }
+    }
+
+    /// Replaces the runtime configuration of the existing bundle at `bundle`, which may have moved since it was made.
+    public func replaceRuntimeConfiguration(at bundle: URL) throws {
+        try JSONEncoder().encode(self).write(to: bundle.appendingPathComponent(Self.runtimeConfigurationFilename), options: .atomic)
     }
 
     public static func readRuntimeConfiguration(from runtimeConfigurationPath: URL) throws -> RuntimeConfiguration {

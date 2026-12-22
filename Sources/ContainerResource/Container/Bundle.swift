@@ -25,7 +25,7 @@ public struct Bundle: Sendable {
     private static let containerRootFsBlockFilename = "rootfs.ext4"
     private static let containerRootFsFilename = "rootfs.json"
 
-    static let containerConfigFilename = "config.json"
+    public static let containerConfigFilename = "config.json"
 
     /// The path to the bundle.
     public let path: URL
@@ -165,13 +165,13 @@ extension Bundle {
         try FileManager.default.removeItem(at: self.path)
     }
 
-    public func write(filename: String, value: Encodable) throws {
-        try Self.write(self.path.appendingPathComponent(filename), value: value)
+    public func write(filename: String, value: Encodable, options: Data.WritingOptions = []) throws {
+        try Self.write(self.path.appendingPathComponent(filename), value: value, options: options)
     }
 
-    private static func write(_ path: URL, value: Encodable) throws {
+    private static func write(_ path: URL, value: Encodable, options: Data.WritingOptions = []) throws {
         let data = try JSONEncoder().encode(value)
-        try data.write(to: path)
+        try data.write(to: path, options: options)
     }
 
     public func load<T>(filename: String) throws -> T where T: Decodable {

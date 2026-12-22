@@ -36,6 +36,10 @@ public actor ContainersService {
         var snapshot: ContainerSnapshot
         var client: RuntimeClient? = nil
 
+        /// Stopped and not bootstrapped: a bootstrapped container has a runtime client but stays stopped
+        /// until its init process starts.
+        var isIdle: Bool { snapshot.status == .stopped && client == nil }
+
         func getClient() throws -> RuntimeClient {
             guard let client else {
                 var message = "no runtime client exists"
@@ -1021,6 +1025,139 @@ public actor ContainersService {
             try await self.lock.withLock(logMetadata: ["acquirer": "\(#function)", "id": "\(id)"]) { context in
                 try await self.cleanUp(id: id, context: context)
             }
+        }
+    }
+
+    /// Stores `configuration` in the bundle at `path`: the runtime configuration first, and the bundle
+    /// configuration, which wins when there is one, last.
+    static func storeConfiguration(_ configuration: ContainerConfiguration, at path: URL) throws {
+        // Written when the container is first started.
+        let bundle = ContainerResource.Bundle(path: path)
+        let hasBundleConfiguration = FileManager.default.fileExists(
+            atPath: bundle.filePath(for: Bundle.containerConfigFilename).path(percentEncoded: false))
+        do {
+            var runtimeConfig = try RuntimeConfiguration.readRuntimeConfiguration(from: path)
+            runtimeConfig.containerConfiguration = configuration
+            try runtimeConfig.replaceRuntimeConfiguration(at: path)
+        } catch let error as ContainerizationError where error.code == .notFound && hasBundleConfiguration {
+            // Nothing to update there.
+        }
+        if hasBundleConfiguration {
+            try bundle.write(filename: Bundle.containerConfigFilename, value: configuration, options: .atomic)
+        }
+    }
+
+    /// Updates the mounts of a stopped container in place. Each mount in `add` replaces the mounts at
+    /// its destination, and the mounts at the destinations in `remove` are dropped.
+    public func updateMounts(id: String, add: [Filesystem], remove: [String]) async throws {
+        log.debug(
+            "ContainersService: enter",
+            metadata: [
+                "func": "\(#function)",
+                "id": "\(id)",
+            ]
+        )
+        defer {
+            log.debug(
+                "ContainersService: exit",
+                metadata: [
+                    "func": "\(#function)",
+                    "id": "\(id)",
+                ]
+            )
+        }
+
+        try await self.lock.withLock(logMetadata: ["acquirer": "\(#function)", "id": "\(id)"]) { context in
+            var state = try await self.getContainerState(id: id, context: context)
+            let previous = state.snapshot.configuration
+            var config = previous
+            config.mounts = try Self.updatedMounts(previous.mounts, add: add, remove: remove)
+            try Self.checkMountsUpdatable(state, to: config.mounts)
+            let path = try self.containerBundlePath(id: id)
+            do {
+                try Self.storeConfiguration(config, at: path)
+            } catch {
+                try? Self.storeConfiguration(previous, at: path)
+                throw error
+            }
+            state.snapshot.configuration = config
+            await self.setContainerState(id, state, context: context)
+        }
+    }
+
+    /// Fails unless the mounts of the container of `state` can be changed to `mounts`: it must be stopped.
+    /// A container sharing another's network starts in a running VM, which can't attach block devices.
+    static func checkMountsUpdatable(_ state: ContainerState, to mounts: [Filesystem]) throws {
+        let id = state.snapshot.id
+        guard state.isIdle else {
+            let status = state.snapshot.status == .stopped ? "starting" : "\(state.snapshot.status)"
+            throw ContainerizationError(.invalidState, message: "container \(id) is \(status); it must be stopped to update its mounts")
+        }
+        // Options compared as a set, without the default `rw`.
+        func blockDevices(_ mounts: [Filesystem]) -> Set<String> {
+            Set(mounts.filter(\.isBlock).map { "\($0.type)\n\($0.source)\n\($0.destination)\n\(Set($0.options).subtracting(["rw"]).sorted())" })
+        }
+        let previous = blockDevices(state.snapshot.configuration.mounts)
+        let updated = blockDevices(mounts)
+        if let pod = state.snapshot.configuration.networkContainer, !updated.isSubset(of: previous) {
+            throw ContainerizationError(
+                .unsupported, message: "container \(id) shares the network of \(pod) and runs in its VM, so it can not get volume or block mounts")
+        }
+    }
+
+    /// `mounts` with the mounts at the destinations in `remove` dropped, and each mount in `add` in
+    /// place of the mounts at its destination, or appended. Destinations are compared normalized.
+    static func updatedMounts(_ mounts: [Filesystem], add: [Filesystem], remove: [String]) throws -> [Filesystem] {
+        func key(_ destination: String) -> String { FilePath(destination).lexicallyNormalized().string }
+
+        var added: [String: Filesystem] = [:]
+        for mount in add {
+            try Self.validateMount(mount)
+            guard added.updateValue(mount, forKey: key(mount.destination)) == nil else {
+                throw ContainerizationError(.invalidArgument, message: "more than one mount at \(mount.destination)")
+            }
+        }
+        let existing = Set(mounts.map { key($0.destination) })
+        var removed = Set<String>()
+        for destination in remove {
+            let destinationKey = key(destination)
+            guard added[destinationKey] == nil else {
+                throw ContainerizationError(.invalidArgument, message: "mount destination \(destination) is both added and removed")
+            }
+            guard existing.contains(destinationKey) else {
+                throw ContainerizationError(.notFound, message: "no mount at \(destination)")
+            }
+            removed.insert(destinationKey)
+        }
+
+        // Each replacement takes the place of the first mount at its destination.
+        var pending = added
+        let kept = mounts.compactMap { mount -> Filesystem? in
+            let destination = key(mount.destination)
+            if removed.contains(destination) {
+                return nil
+            }
+            return added[destination] == nil ? mount : pending.removeValue(forKey: destination)
+        }
+        return kept + add.filter { pending[key($0.destination)] != nil }
+    }
+
+    /// Fails unless `mount` has an absolute destination and, unless it is a tmpfs, an absolute source on
+    /// the host that exists.
+    static func validateMount(_ mount: Filesystem) throws {
+        guard FilePath(mount.destination).isAbsolute else {
+            throw ContainerizationError(.invalidArgument, message: "mount destination '\(mount.destination)' is not an absolute path")
+        }
+        guard !mount.isTmpfs else {
+            return
+        }
+        guard mount.source.hasPrefix("/") else {
+            throw ContainerizationError(.invalidArgument, message: "mount source \(mount.source) is not an absolute path on the host")
+        }
+        // Only a missing source is refused: the API server may lack the access the runtime has.
+        var info = stat()
+        guard stat(mount.source, &info) == 0 || errno != ENOENT else {
+            throw ContainerizationError(.invalidArgument, message: "mount source \(mount.source) does not exist")
         }
     }
 

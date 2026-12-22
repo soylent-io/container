@@ -304,6 +304,17 @@ public struct ContainersHarness: Sendable {
     }
 
     @Sendable
+    public func updateMounts(_ message: XPCMessage) async throws -> XPCMessage {
+        guard let id = message.string(key: .id) else {
+            throw ContainerizationError(.invalidArgument, message: "id cannot be empty")
+        }
+        let add = try message.dataNoCopy(key: .mounts).map { try JSONDecoder().decode([Filesystem].self, from: $0) } ?? []
+        let remove = try message.dataNoCopy(key: .mountDestinations).map { try JSONDecoder().decode([String].self, from: $0) } ?? []
+        try await service.updateMounts(id: id, add: add, remove: remove)
+        return message.reply()
+    }
+
+    @Sendable
     public func diskUsage(_ message: XPCMessage) async throws -> XPCMessage {
         guard let containerId = message.string(key: .id) else {
             throw ContainerizationError(.invalidArgument, message: "id cannot be empty")
