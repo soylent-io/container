@@ -14,14 +14,12 @@
 // limitations under the License.
 //===----------------------------------------------------------------------===//
 
-import Containerization
-
 /// Decides the memory balloon target for idle memory reclaim. Free of I/O: the runtime samples the VM
 /// and applies the decisions.
 ///
 /// The target is the memory the guest may keep. While the VM is idle, the target moves down toward
-/// what the guest uses, in steps, and never below a floor. Any sign of activity, or a missing sample,
-/// moves it back to the ceiling at once.
+/// a floor, in steps: what the guest can't give up, plus a headroom. Any sign of activity, or a missing
+/// sample, moves it back to the ceiling at once.
 struct MemoryReclaimPolicy: Sendable, Equatable {
     /// How often the runtime samples the VM.
     var sampleInterval: Duration = .seconds(10)
@@ -31,11 +29,14 @@ struct MemoryReclaimPolicy: Sendable, Equatable {
     var idleCPU: Double = 0.02
     /// The largest step down, as a fraction of the VM's memory.
     var maxStepFraction: Double = 0.25
-    /// Memory the guest keeps available: `headroomFraction` of the VM, at least `minHeadroom`.
+    /// Memory the guest keeps available: `headroomFraction` of the VM, at least `minHeadroom`. A burst up to
+    /// this size between two samples fits without waiting for the balloon to deflate. It also holds the
+    /// page cache that the containers and the guest agent run from.
     var minHeadroom: UInt64 = 64 << 20
-    var headroomFraction: Double = 0.1
-    /// Memory the guest kernel and agent use outside the containers.
-    var guestOverhead: UInt64 = VMResources.guestMemoryOverhead
+    var headroomFraction: Double = 1.0 / 16
+    /// The target follows the floor only when they differ by at least this fraction of the headroom, since
+    /// MemAvailable fluctuates. So an idle guest keeps at least the rest of the headroom.
+    var slackFraction: Double = 0.25
     /// Refaults per sample above which the VM is busy. A few are expected after shrinking evicts cache.
     var maxIdleRefaults: UInt64 = 256
 
@@ -53,7 +54,7 @@ struct MemoryReclaimPolicy: Sendable, Equatable {
         var time: Duration
         /// Each container's counters, by ID.
         var containers: [String: Counters]
-        /// The containers' anonymous memory, summed.
+        /// The containers' anonymous memory, summed. Only logged.
         var anonBytes: UInt64
         /// The guest's MemAvailable.
         var memAvailableBytes: UInt64
@@ -132,22 +133,23 @@ struct MemoryReclaimPolicy: Sendable, Equatable {
             return clamp(memory)
         }
         // Wait for the balloon to reach the last target: until then MemAvailable overstates what's spare.
-        guard sample.balloonBytes >= memory.size - min(memory.size, memory.target) else {
+        guard memory.target <= memory.ceiling, sample.balloonBytes >= memory.size - min(memory.size, memory.target) else {
             return clamp(memory)
         }
 
-        let floor = roundUp(guestOverhead + sample.anonBytes + headroom)
+        // What the guest can't give up: its kernel, agent and containers, measured rather than assumed.
+        let used = memory.size - min(memory.size, sample.memAvailableBytes + sample.balloonBytes)
+        let floor = roundUp(used + headroom)
         let maxStep = roundUp(UInt64(Double(memory.size) * maxStepFraction))
-        let spare = sample.memAvailableBytes - min(sample.memAvailableBytes, headroom)
-        let wanted = max(memory.target - min(memory.target, spare), memory.target - min(memory.target, maxStep))
-        let target = min(max(roundUp(wanted), floor), memory.ceiling)
-        guard target != memory.target else {
+        let target = min(max(floor, memory.target - min(memory.target, maxStep)), memory.ceiling)
+        let change = max(target, memory.target) - min(target, memory.target)
+        guard change > 0, Double(change) >= Double(headroom) * slackFraction else {
             return .keep
         }
         let why = target < memory.target ? "idle" : "below the floor"
         return .set(
             target: target,
-            reason: "\(why): MemAvailable \(sample.memAvailableBytes), anon \(sample.anonBytes), floor \(floor)"
+            reason: "\(why): MemAvailable \(sample.memAvailableBytes), anon \(sample.anonBytes), used \(used), floor \(floor)"
         )
     }
 

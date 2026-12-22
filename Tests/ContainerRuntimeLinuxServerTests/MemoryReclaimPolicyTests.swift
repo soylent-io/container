@@ -21,7 +21,7 @@ import Testing
 
 struct MemoryReclaimPolicyTests {
     static let mib: UInt64 = 1 << 20
-    // A 1 GiB VM: 128 MiB overhead, headroom 10% = 102.4 MiB, steps of at most 256 MiB.
+    // A 1 GiB VM: headroom 1/16 = 64 MiB, steps of at most 256 MiB.
     let size = 1024 * mib
     let policy = MemoryReclaimPolicy(sampleInterval: .seconds(10), idleWindow: .seconds(30))
 
@@ -34,7 +34,7 @@ struct MemoryReclaimPolicyTests {
     /// A quiet sample at `seconds`, with the balloon at what `target` asks for.
     func sample(
         _ seconds: Int64, cpuUsec: UInt64 = 0, anon: UInt64 = 100 << 20, refaults: UInt64 = 0, available: UInt64 = 800 << 20,
-        target: UInt64? = nil
+        target: UInt64? = nil, size: UInt64 = 1024 << 20
     ) -> MemoryReclaimPolicy.Sample {
         .init(
             time: .seconds(seconds), containers: ["c": .init(cpuUsageUsec: cpuUsec, refaults: refaults)], anonBytes: anon,
@@ -58,7 +58,7 @@ struct MemoryReclaimPolicyTests {
 
     @Test func shrinksInStepsWhileIdle() throws {
         var state = MemoryReclaimPolicy.State()
-        // 800 MiB available minus ~102 MiB headroom is more than a step: take 256 MiB.
+        // 800 MiB available minus 64 MiB headroom is more than a step: take 256 MiB.
         guard case .set(let first, _) = idle(until: 30, &state) else {
             Issue.record("expected a shrink after the idle window")
             return
@@ -89,21 +89,43 @@ struct MemoryReclaimPolicyTests {
         #expect(policy.step(&state, sample: lagging, execSessions: 0, memory: memory(target: first)) == .keep)
     }
 
-    @Test func neverShrinksBelowTheFloor() {
-        var state = MemoryReclaimPolicy.State()
-        let anon: UInt64 = 600 * mib
-        let headroom = policy.headroom(memory())
-        let floor = (policy.guestOverhead + anon + headroom + mib - 1) / mib * mib
-        var decision = MemoryReclaimPolicy.Decision.keep
-        for t in stride(from: Int64(0), through: 30, by: 10) {
-            decision = policy.step(&state, sample: sample(t, anon: anon), execSessions: 0, memory: memory())
+    /// Quiet samples of a guest that uses `used` MiB it can't give up, each applied at once, and the last target.
+    func settle(used: UInt64, size: UInt64, from start: UInt64? = nil, _ state: inout MemoryReclaimPolicy.State, seconds: Range<Int64> = 0..<200) -> UInt64 {
+        var target = start ?? size
+        for t in stride(from: seconds.lowerBound, to: seconds.upperBound, by: 10) {
+            let sample = sample(t, available: target - min(target, used * mib), target: target, size: size)
+            let decision = policy.step(&state, sample: sample, execSessions: 0, memory: .init(size: size, ceiling: size, target: target))
+            target = decision.target ?? target
         }
-        #expect(decision.target == max(floor, size - 256 * mib))
-        // Close to the floor, the next step stops at it.
-        let target = floor + 10 * mib
-        decision = policy.step(&state, sample: sample(40, anon: anon, target: target), execSessions: 0, memory: memory(target: target))
-        #expect(decision.target == floor)
-        #expect(policy.step(&state, sample: sample(50, anon: anon, target: floor), execSessions: 0, memory: memory(target: floor)) == .keep)
+        return target
+    }
+
+    @Test func settlesAtMeasuredUsePlusHeadroom() {
+        // The VM of an idle 1 GiB container has 1152 MiB. 108 and 237 MiB are estimates of what its guest
+        // can't give up, without and with the free memory the kernel reserves for huge pages.
+        var state = MemoryReclaimPolicy.State()
+        #expect(settle(used: 108, size: 1152 * mib, &state) == (108 + 72) * mib)
+        state = .init()
+        #expect(settle(used: 237, size: 1152 * mib, &state) == (237 + 72) * mib)
+        // The minimum headroom, and a larger VM's.
+        state = .init()
+        #expect(settle(used: 100, size: 640 * mib, &state) == (100 + 64) * mib)
+        state = .init()
+        #expect(settle(used: 200, size: 8320 * mib, &state) == (200 + 520) * mib)
+    }
+
+    @Test func followsSlowGrowthWhileIdle() {
+        var state = MemoryReclaimPolicy.State()
+        let size = 1152 * mib
+        var target = settle(used: 108, size: size, &state)
+        // Too little growth to act on, then enough: the headroom is restored without leaving idle.
+        #expect(settle(used: 120, size: size, from: target, &state, seconds: 200..<210) == target)
+        target = settle(used: 130, size: size, from: target, &state, seconds: 210..<220)
+        #expect(target == (130 + 72) * mib)
+        #expect(state.idleSince != nil)
+        // A burst that takes over half the headroom is pressure.
+        #expect(settle(used: 170, size: size, from: target, &state, seconds: 220..<230) == size)
+        #expect(state.idleSince == nil)
     }
 
     @Test func growsAtOnceWhenBusy() {
@@ -130,7 +152,7 @@ struct MemoryReclaimPolicyTests {
     @Test func growsWhenLowOnMemory() {
         let shrunk = 512 * mib
         var state = MemoryReclaimPolicy.State(previous: sample(0, target: shrunk), idleSince: .seconds(0))
-        let low = sample(10, available: 32 * mib, target: shrunk)
+        let low = sample(10, available: 31 * mib, target: shrunk)
         #expect(policy.step(&state, sample: low, execSessions: 0, memory: memory(target: shrunk)).target == size)
     }
 
@@ -198,6 +220,13 @@ struct MemoryReclaimPolicyTests {
         // A target above a lowered ceiling comes down to it.
         state = .init()
         #expect(policy.step(&state, sample: sample(0), execSessions: 0, memory: memory(target: size, ceiling: ceiling)).target == ceiling)
+
+        // Even by less than the slack, while idle.
+        state = .init(previous: sample(0, target: size), idleSince: .seconds(0))
+        let slightlyLower = size - mib
+        #expect(
+            policy.step(&state, sample: sample(30, available: 64 * mib, target: size), execSessions: 0, memory: memory(target: size, ceiling: slightlyLower))
+                .target == slightlyLower)
     }
 }
 
