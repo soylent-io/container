@@ -79,12 +79,18 @@ public actor ExitMonitor {
             throw ContainerizationError(.invalidState, message: "already have a running task tracking process \(id)")
         }
         self.runningTasks[id] = Task {
+            let exitStatus: ExitStatus
             do {
-                let exitStatus = try await waitingOn()
-                try await onExit(id, exitStatus)
+                exitStatus = try await waitingOn()
             } catch {
                 self.log?.error("WaitHandler for \(id) threw error \(String(describing: error))")
-                try? await onExit(id, ExitStatus(exitCode: -1))
+                exitStatus = ExitStatus(exitCode: -1)
+            }
+            // Once, even if it fails: the callback may count exits.
+            do {
+                try await onExit(id, exitStatus)
+            } catch {
+                self.log?.error("ExitCallback for \(id) threw error \(String(describing: error))")
             }
         }
     }

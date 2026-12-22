@@ -264,6 +264,51 @@ struct ContainersServiceConcurrencyTests {
         }
     }
 
+    /// `a` runs in its own VM, `guest` in that of `pod`, and `pod` starts again in its VM, which `guest` keeps.
+    @Test(arguments: ["a", "guest", "pod"])
+    func exitOfEarlierRunIsIgnored(id: String) async throws {
+        let configurations = [
+            Fixture.configuration(id: "a"), Fixture.configuration(id: "pod"), Fixture.guestConfiguration(id: "guest", pod: "pod"),
+        ]
+        try await Self.withHost(configurations) { host in
+            for id in ["a", "pod", "guest"] {
+                try await host.start(id)
+            }
+            await host.runtime.hold(.exit(id))
+            try await host.stop(id)
+            try await host.reached(.exit(id))
+            try await host.start(id)
+
+            // The first run's exit is reported only now.
+            await host.runtime.release(.exit(id))
+            try await Task.sleep(for: .milliseconds(100))
+            #expect(try await host.status(id) == .running)
+            #expect(await host.runtime.helpers == ["a", "pod"])
+
+            // The second run's own exit still counts.
+            await host.runtime.exit(id)
+            try await Self.eventually("\(id) is stopped") { try await host.status(id) == .stopped }
+        }
+    }
+
+    @Test
+    func stopOfEarlierRunIsIgnored() async throws {
+        try await Self.withHost("a") { host in
+            try await host.start("a")
+            await host.runtime.hold(.stop("a"))
+            let stop = Operation { try await host.stop("a") }
+            try await host.reached(.stop("a"))
+            // It exits by itself and starts again before the stop returns.
+            await host.runtime.exit("a")
+            try await Self.eventually("a is stopped") { await host.runtime.helpers.isEmpty }
+            try await host.start("a")
+            await host.runtime.release(.stop("a"))
+            try await stop.value()
+            #expect(try await host.status("a") == .running)
+            #expect(await host.runtime.helpers == ["a"])
+        }
+    }
+
     @Test
     func containersSharingVMStartInOrder() async throws {
         let configurations = [Fixture.configuration(id: "pod")] + ["g1", "g2"].map { Fixture.guestConfiguration(id: $0, pod: "pod") }

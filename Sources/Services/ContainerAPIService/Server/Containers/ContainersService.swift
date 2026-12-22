@@ -35,6 +35,8 @@ public actor ContainersService {
     struct ContainerState {
         var snapshot: ContainerSnapshot
         var client: RuntimeClient? = nil
+        /// Identifies the bootstrap that `client` comes from, to tell an exit of an earlier run.
+        var run: UUID? = nil
         /// Being deleted: it still holds its ID, names, networks and volumes, but isn't found any more.
         var isBeingRemoved = false
 
@@ -622,11 +624,7 @@ public actor ContainersService {
                 let runtimeClient = try await self.runtimeHelpers.connect(id, runtime, nil)
                 try await runtimeClient.bootstrap(stdio: stdio, networkBootstrapInfos: networkBootstrapInfos, dynamicEnv: dynamicEnv)
 
-                try await self.exitMonitor.registerProcess(
-                    id: id,
-                    onExit: self.handleContainerExit
-                )
-
+                state.run = try await self.registerRun(of: id)
                 state.client = runtimeClient
                 await self.setContainerState(id, state, context: context)
             } catch {
@@ -843,7 +841,7 @@ public actor ContainersService {
         // container's init process, follow up with the same API-server cleanup
         // that `stop` performs.
         if processID == id, (try? Signal(signal)) == .kill {
-            try await handleContainerExit(id: id)
+            try await handleContainerExit(id: id, run: state.run)
         } else {
             await syncResumed(id: id, client: client)
         }
@@ -906,7 +904,7 @@ public actor ContainersService {
                 throw err
             }
         }
-        try await handleContainerExit(id: id)
+        try await handleContainerExit(id: id, run: state.run)
     }
 
     public func dial(id: String, port: UInt32) async throws -> FileHandle {
@@ -1573,13 +1571,22 @@ public actor ContainersService {
         try await client.clean(id: id)
     }
 
-    private func handleContainerExit(id: String, code: ExitStatus? = nil) async throws {
+    /// Starts a new run of container `id`, whose exit will be handled.
+    private func registerRun(of id: String) async throws -> UUID {
+        let run = UUID()
+        try await self.exitMonitor.registerProcess(id: id) { id, code in
+            try await self.handleContainerExit(id: id, run: run, code: code)
+        }
+        return run
+    }
+
+    private func handleContainerExit(id: String, run: UUID?, code: ExitStatus? = nil) async throws {
         try await self.withContainerLock(id, isTeardown: true, logMetadata: ["acquirer": "\(#function)", "id": "\(id)"]) { [self] context in
-            try await handleContainerExit(id: id, code: code, context: context)
+            try await handleContainerExit(id: id, run: run, code: code, context: context)
         }
     }
 
-    private func handleContainerExit(id: String, code: ExitStatus?, context: ContainerLocks.Ticket) async throws {
+    private func handleContainerExit(id: String, run: UUID?, code: ExitStatus?, context: ContainerLocks.Ticket) async throws {
         if let code {
             self.log.info(
                 "handling container exit",
@@ -1592,7 +1599,8 @@ public actor ContainersService {
         var state: ContainerState
         do {
             state = try self.getContainerState(id: id, context: context)
-            if state.snapshot.status == .stopped {
+            // The container may have been started again since `run` ended.
+            if state.snapshot.status == .stopped || state.run != run {
                 return
             }
         } catch {
@@ -1723,7 +1731,7 @@ public actor ContainersService {
             let client = try await self.runtimeHelpers.connect(id, state.snapshot.configuration.runtimeHandler, guest)
             runtimeClient = client
             try await client.bootstrap(stdio: stdio, networkBootstrapInfos: networkBootstrapInfos, dynamicEnv: dynamicEnv)
-            try await self.exitMonitor.registerProcess(id: id, onExit: self.handleContainerExit)
+            state.run = try await self.registerRun(of: id)
             state.client = client
             await self.setContainerState(id, state, context: context)
         } catch {

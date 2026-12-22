@@ -32,6 +32,8 @@ actor FakeRuntime {
         case start(String, String)
         case state(String)
         case stop(String)
+        /// Reports that the init process of a container ended.
+        case exit(String)
         /// Deregisters the helper of a container.
         case deregister(String)
     }
@@ -39,13 +41,15 @@ actor FakeRuntime {
     private(set) var steps: [Step] = []
     /// The containers whose helper is registered.
     private(set) var helpers: Set<String> = []
-    private var running: Set<String> = []
-    /// The containers whose last run ended by itself.
-    private var exited: Set<String> = []
-    private var exits: [String: [CheckedContinuation<Void, Never>]] = [:]
-    /// Waits for processes that `stop` ended. They never return: the service could handle such an exit after
-    /// it started the container again, and would stop it.
-    private var stopped: [CheckedContinuation<Void, Never>] = []
+    /// A run of a container: its ID, and the number of runs before it.
+    private struct Run: Hashable {
+        let id: String
+        let number: Int
+    }
+
+    private var runs: [String: Int] = [:]
+    private var running: Set<Run> = []
+    private var exits: [Run: [CheckedContinuation<Void, Never>]] = [:]
     private var held: [Step: [CheckedContinuation<Void, Never>]] = [:]
     private var failing: Set<Step> = []
 
@@ -76,9 +80,12 @@ actor FakeRuntime {
 
     /// Ends the init process of container `id`.
     func exit(_ id: String) {
-        running.remove(id)
-        exited.insert(id)
-        exits.removeValue(forKey: id)?.forEach { $0.resume() }
+        exit(Run(id: id, number: runs[id, default: 0]))
+    }
+
+    private func exit(_ run: Run) {
+        running.remove(run)
+        exits.removeValue(forKey: run)?.forEach { $0.resume() }
     }
 
     private func run(_ step: Step) async throws {
@@ -103,31 +110,28 @@ actor FakeRuntime {
         helpers.remove(id)
     }
 
-    private func start(_ id: String, processID: String) async throws {
-        try await run(.start(id, processID))
-        if id == processID {
-            running.insert(id)
-            exited.remove(id)
+    private func start(_ run: Run, processID: String) async throws {
+        try await self.run(.start(run.id, processID))
+        if run.id == processID {
+            running.insert(run)
         }
     }
 
-    private func wait(_ id: String) async {
-        if running.contains(id) {
-            await withCheckedContinuation { exits[id, default: []].append($0) }
-        } else if !exited.contains(id) {
-            await withCheckedContinuation { stopped.append($0) }
+    private func wait(_ run: Run) async throws {
+        if running.contains(run) {
+            await withCheckedContinuation { exits[run, default: []].append($0) }
         }
+        try await self.run(.exit(run.id))
     }
 
-    private func stop(_ id: String) async throws {
-        try await run(.stop(id))
-        running.remove(id)
-        stopped += exits.removeValue(forKey: id) ?? []
+    private func stop(_ run: Run) async throws {
+        try await self.run(.stop(run.id))
+        exit(run)
     }
 
-    private func snapshot(_ id: String) async throws -> SandboxSnapshot {
-        try await run(.state(id))
-        return SandboxSnapshot(status: running.contains(id) ? .running : .stopped, networks: [], containers: [])
+    private func snapshot(_ run: Run) async throws -> SandboxSnapshot {
+        try await self.run(.state(run.id))
+        return SandboxSnapshot(status: running.contains(run) ? .running : .stopped, networks: [], containers: [])
     }
 
     private func requireHelper(_ id: String) throws {
@@ -138,6 +142,8 @@ actor FakeRuntime {
 
     private func connect(_ id: String, runtime: String, helper: String) throws -> RuntimeClient {
         try requireHelper(helper)
+        runs[id, default: 0] += 1
+        let run = Run(id: id, number: runs[id, default: 0])
         // Each handles a request and returns what to set in the reply, which can only be created once.
         typealias Reply = @Sendable (XPCMessage) -> Void
         let empty: Reply = { _ in }
@@ -147,20 +153,20 @@ actor FakeRuntime {
                 return empty
             },
             .start: { request in
-                try await self.start(id, processID: request.id())
+                try await self.start(run, processID: request.id())
                 return empty
             },
             .stop: { _ in
-                try await self.stop(id)
+                try await self.stop(run)
                 return empty
             },
             .shutdown: { _ in empty },
             .state: { _ in
-                let snapshot = try JSONEncoder().encode(await self.snapshot(id))
+                let snapshot = try JSONEncoder().encode(await self.snapshot(run))
                 return { $0.set(key: RuntimeKeys.snapshot.rawValue, value: snapshot) }
             },
             .wait: { _ in
-                await self.wait(id)
+                try await self.wait(run)
                 return {
                     $0.set(key: RuntimeKeys.exitCode.rawValue, value: Int64(0))
                     $0.set(key: RuntimeKeys.exitedAt.rawValue, value: Date())
