@@ -64,6 +64,10 @@ public enum XPCKeys: String {
     case dynamicEnv
     /// A memory size in bytes.
     case memoryInBytes
+    /// Mounts to add to a container.
+    case mounts
+    /// Destinations of mounts to remove from a container.
+    case mountDestinations
 
     /// Health check request.
     case ping
@@ -174,6 +178,7 @@ public enum XPCRoute: String {
     case containerExport
     case containerClean
     case containerRename
+    case containerUpdateMounts
 
     case pluginLoad
     case pluginGet

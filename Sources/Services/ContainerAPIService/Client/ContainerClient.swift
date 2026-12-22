@@ -258,6 +258,21 @@ public struct ContainerClient: Sendable {
         try await xpcClient.send(request)
     }
 
+    /// Update the mounts of a stopped container in place, keeping its ID, root filesystem and the
+    /// containers sharing its network. Each mount in `add` replaces the mounts at its destination, or
+    /// is appended; the mounts at the destinations in `remove` are dropped. A container that starts in a
+    /// running VM, one sharing another's network or one whose VM still runs containers sharing its
+    /// network, can't get volume or block mounts; the latter can't lose them either while they run.
+    ///
+    /// Errors keep the server's code, such as `.notFound`, `.invalidState` or `.invalidArgument`.
+    public func updateMounts(id: String, add: [Filesystem] = [], remove: [String] = []) async throws {
+        let request = XPCMessage(route: .containerUpdateMounts)
+        request.set(key: .id, value: id)
+        request.set(key: .mounts, value: try JSONEncoder().encode(add))
+        request.set(key: .mountDestinations, value: try JSONEncoder().encode(remove))
+        try await xpcClient.send(request)
+    }
+
     /// Get the disk usage for a container.
     public func diskUsage(id: String) async throws -> UInt64 {
         let request = XPCMessage(route: .containerDiskUsage)

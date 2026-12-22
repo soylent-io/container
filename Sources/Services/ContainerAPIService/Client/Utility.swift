@@ -185,32 +185,7 @@ public struct Utility {
             defaultMemory: containerSystemConfig.container.memory
         )
 
-        let tmpfs = try Parser.tmpfsMounts(management.tmpFs)
-        let volumesOrFs = try Parser.volumes(management.volumes)
-        let mountsOrFs = try Parser.mounts(management.mounts)
-
-        var resolvedMounts: [Filesystem] = []
-        resolvedMounts.append(contentsOf: tmpfs)
-
-        // Resolve volumes and filesystems
-        for item in (volumesOrFs + mountsOrFs) {
-            switch item {
-            case .filesystem(let fs):
-                resolvedMounts.append(fs)
-            case .volume(let parsed):
-                let volume = try await getOrCreateVolume(parsed: parsed, log: log)
-                let volumeMount = Filesystem.volume(
-                    name: parsed.name,
-                    format: volume.format,
-                    source: volume.source,
-                    destination: parsed.destination,
-                    options: parsed.options
-                )
-                resolvedMounts.append(volumeMount)
-            }
-        }
-
-        config.mounts = resolvedMounts
+        config.mounts = try await resolveMounts(tmpfs: management.tmpFs, volumes: management.volumes, mounts: management.mounts, log: log).mounts
 
         if let shmSizeStr = management.shmSize {
             let measurement = try Measurement.parse(parsing: shmSizeStr)
@@ -449,9 +424,51 @@ public struct Utility {
         return result
     }
 
+    /// The mounts of `--tmpfs`, `--volume` and `--mount` arguments, creating the volumes they name that
+    /// don't exist, and the names of the anonymous volumes created. If it fails, it deletes those. Named
+    /// volumes are kept: once created, another command may use them.
+    public static func resolveMounts(
+        tmpfs: [String], volumes: [String], mounts: [String], log: Logger
+    ) async throws -> (mounts: [Filesystem], anonymousVolumes: [String]) {
+        var resolvedMounts = try Parser.tmpfsMounts(tmpfs)
+        var anonymousVolumes: [String] = []
+        do {
+            for item in try Parser.volumes(volumes) + Parser.mounts(mounts) {
+                switch item {
+                case .filesystem(let fs):
+                    resolvedMounts.append(fs)
+                case .volume(let parsed):
+                    let (volume, created) = try await getOrCreateVolume(parsed: parsed, log: log)
+                    if created && parsed.isAnonymous {
+                        anonymousVolumes.append(parsed.name)
+                    }
+                    resolvedMounts.append(
+                        Filesystem.volume(
+                            name: parsed.name,
+                            format: volume.format,
+                            source: volume.source,
+                            destination: parsed.destination,
+                            options: parsed.options
+                        ))
+                }
+            }
+        } catch {
+            await deleteVolumes(anonymousVolumes)
+            throw error
+        }
+        return (resolvedMounts, anonymousVolumes)
+    }
+
+    /// Deletes the volumes `names`, as far as it can.
+    public static func deleteVolumes(_ names: [String]) async {
+        for name in names {
+            try? await ClientVolume.delete(name: name)
+        }
+    }
+
     /// Gets an existing volume or creates it if it doesn't exist.
     /// Shows a warning for named volumes when auto-creating.
-    private static func getOrCreateVolume(parsed: ParsedVolume, log: Logger) async throws -> VolumeConfiguration {
+    private static func getOrCreateVolume(parsed: ParsedVolume, log: Logger) async throws -> (VolumeConfiguration, created: Bool) {
         let labels = parsed.isAnonymous ? [VolumeConfiguration.anonymousLabel: ""] : [:]
 
         let volume: VolumeConfiguration
@@ -482,6 +499,6 @@ public struct Utility {
             log.warning("named volume was automatically created", metadata: ["volume": "\(parsed.name)"])
         }
 
-        return volume
+        return (volume, wasCreated)
     }
 }

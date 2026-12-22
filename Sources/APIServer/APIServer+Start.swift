@@ -313,6 +313,7 @@ extension APIServer {
             routes[XPCRoute.containerExport] = XPCServer.route(harness.export)
             routes[XPCRoute.containerClean] = XPCServer.route(harness.clean)
             routes[XPCRoute.containerRename] = XPCServer.route(harness.rename)
+            routes[XPCRoute.containerUpdateMounts] = XPCServer.route(harness.updateMounts)
 
             return service
         }
