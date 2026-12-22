@@ -33,6 +33,8 @@ enum ContainersServiceFixture {
 
     static let runtimeName = "container-runtime-linux"
 
+    static let kernel = Kernel(path: URL(fileURLWithPath: "/kernel"), platform: .linuxArm)
+
     static func installRuntime(appRoot: URL) throws -> URL {
         let plugins = appRoot.appendingPathComponent("plugins")
         let bin = plugins.appendingPathComponent(runtimeName).appendingPathComponent("bin")
@@ -89,7 +91,7 @@ enum ContainersServiceFixture {
         let runtimeConfig = RuntimeConfiguration(
             path: path,
             initialFilesystem: .block(format: "ext4", source: "/init.ext4", destination: "/", options: ["ro"]),
-            kernel: Kernel(path: URL(fileURLWithPath: "/kernel"), platform: .linuxArm),
+            kernel: Self.kernel,
             containerConfiguration: configuration,
             options: options
         )
@@ -109,7 +111,7 @@ enum ContainersServiceFixture {
         return config
     }
 
-    static func makeService(appRoot: URL) async throws -> ContainersService {
+    static func makeService(appRoot: URL, runtimeHelpers: RuntimeHelpers? = nil) async throws -> ContainersService {
         let pluginLoader = try PluginLoader(
             appRoot: appRoot,
             installRoot: appRoot,
@@ -121,7 +123,8 @@ enum ContainersServiceFixture {
             appRoot: appRoot,
             pluginLoader: pluginLoader,
             containerSystemConfig: ContainerSystemConfig(dns: DNSConfig(domain: "test")),
-            log: Self.log
+            log: Self.log,
+            runtimeHelpers: runtimeHelpers ?? .launchd(loader: pluginLoader, debug: false)
         )
     }
 

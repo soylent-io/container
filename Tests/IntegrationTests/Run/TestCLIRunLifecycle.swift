@@ -41,6 +41,34 @@ struct TestCLIRunLifecycle {
         }
     }
 
+    @Test func testParallelRun() async throws {
+        try await ContainerFixture.with { f in
+            let names = (0..<3).map { "\(f.testID)-c\($0)" }
+            for name in names {
+                f.addCleanup { try f.doRemoveIfExists(name, force: true, ignoreFailure: true) }
+            }
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                for name in names {
+                    group.addTask { try await f.doLongRun(name: name, autoRemove: false) }
+                }
+                try await group.waitForAll()
+            }
+            for name in names {
+                #expect(try f.getContainerStatus(name) == "running")
+                #expect(try f.doExec(name, cmd: ["echo", name]).trimmingCharacters(in: .whitespacesAndNewlines) == name)
+            }
+
+            // Stopping some doesn't disturb the others.
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                for name in names.dropLast() {
+                    group.addTask { try f.doRemove(name, force: true) }
+                }
+                try await group.waitForAll()
+            }
+            #expect(try f.getContainerStatus(names[2]) == "running")
+        }
+    }
+
     @Test func testStartIdempotent() async throws {
         try await ContainerFixture.with { f in
             let image = WarmupImage.alpine320.rawValue
