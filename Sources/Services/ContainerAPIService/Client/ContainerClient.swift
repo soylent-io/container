@@ -240,11 +240,7 @@ public struct ContainerClient: Sendable {
             request.set(key: .forceDelete, value: force)
             try await xpcClient.send(request)
         } catch {
-            throw ContainerizationError(
-                .internalError,
-                message: "failed to delete container",
-                cause: error
-            )
+            throw ContainerizationError(wrapping: error, message: "failed to delete container")
         }
     }
 

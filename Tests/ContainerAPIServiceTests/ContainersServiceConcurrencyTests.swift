@@ -235,6 +235,47 @@ struct ContainersServiceConcurrencyTests {
         }
     }
 
+    @Test(arguments: [FakeRuntime.Step.bootstrap("a"), .start("a", "a"), .state("a")])
+    func deleteWithoutForceDuringStartIsRefused(step: FakeRuntime.Step) async throws {
+        try await Self.withHost("a") { host in
+            await host.runtime.hold(step)
+            let start = Operation {
+                try await host.bootstrap("a")
+                // The delete waiting for the bootstrap is refused before the process starts.
+                try await Task.sleep(for: .milliseconds(50))
+                try await host.service.startProcess(id: "a", processID: "a")
+            }
+            try await host.reached(step)
+            let delete = Operation { try await host.service.delete(id: "a", force: false) }
+            #expect(try await delete.isBlocked())
+            await host.runtime.releaseAll()
+            try await start.value()
+            await Fixture.expectError(.invalidState) { try await delete.value() }
+            #expect(try await host.status("a") == .running)
+            #expect(await host.runtime.helpers == ["a"])
+
+            try await host.service.delete(id: "a", force: true)
+            #expect(try await host.service.list().isEmpty)
+            #expect(await host.runtime.helpers.isEmpty)
+        }
+    }
+
+    @Test
+    func forcedDeleteDuringProcessStartRemoves() async throws {
+        try await Self.withHost("a") { host in
+            await host.runtime.hold(.start("a", "a"))
+            let start = Operation { try await host.start("a") }
+            try await host.reached(.start("a", "a"))
+            let delete = Operation { try await host.service.delete(id: "a", force: true) }
+            #expect(try await delete.isBlocked())
+            await host.runtime.releaseAll()
+            try await start.value()
+            try await delete.value()
+            #expect(try await host.service.list().isEmpty)
+            #expect(await host.runtime.helpers.isEmpty)
+        }
+    }
+
     @Test
     func stopAndExitDuringStartLeaveContainerStopped() async throws {
         try await Self.withHost("a", "b") { host in

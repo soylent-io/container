@@ -19,6 +19,7 @@ import ContainerAPIClient
 import ContainerResource
 import ContainerizationError
 import Foundation
+import Logging
 
 extension Application {
     public struct ContainerPrune: AsyncLoggableCommand {
@@ -35,26 +36,9 @@ extension Application {
         public func run() async throws {
             let client = ContainerClient()
             let filters = ContainerListFilters(status: .stopped).withoutPlugins([ResourcePluginValues.machine, ResourcePluginValues.cluster])
-            let containersToPrune = try await client.list(filters: filters)
-
-            var prunedContainerIds = [String]()
-            var totalSize: UInt64 = 0
-
-            for container in containersToPrune {
-                do {
-                    let actualSize = try await client.diskUsage(id: container.id)
-                    totalSize += actualSize
-                    try await client.delete(id: container.id)
-                    prunedContainerIds.append(container.id)
-                } catch {
-                    log.error(
-                        "failed to prune container",
-                        metadata: [
-                            "id": "\(container.id)",
-                            "error": "\(error)",
-                        ])
-                }
-            }
+            let containersToPrune = try await client.list(filters: filters).map { $0.id }
+            let (prunedContainerIds, totalSize) = await Self.prune(
+                containersToPrune, log: log, diskUsage: { try await client.diskUsage(id: $0) }, delete: { try await client.delete(id: $0) })
 
             let formatter = ByteCountFormatter()
             let freed = formatter.string(fromByteCount: Int64(totalSize))
@@ -63,6 +47,37 @@ extension Application {
                 print(name)
             }
             log.info("Reclaimed \(freed) in disk space")
+        }
+
+        /// Deletes the containers `ids`, listed as stopped, but those started since. Returns the deleted
+        /// ones and the disk space they used.
+        static func prune(
+            _ ids: [String],
+            log: Logger,
+            diskUsage: (String) async throws -> UInt64,
+            delete: (String) async throws -> Void
+        ) async -> (ids: [String], size: UInt64) {
+            var pruned = [String]()
+            var totalSize: UInt64 = 0
+            for id in ids {
+                do {
+                    let size = try await diskUsage(id)
+                    try await delete(id)
+                    totalSize += size
+                    pruned.append(id)
+                } catch let error as ContainerizationError where error.code == .invalidState {
+                    // Normally started since it was listed; the error says why.
+                    log.warning("skipped container", metadata: ["id": "\(id)", "error": "\(error)"])
+                } catch {
+                    log.error(
+                        "failed to prune container",
+                        metadata: [
+                            "id": "\(id)",
+                            "error": "\(error)",
+                        ])
+                }
+            }
+            return (pruned, totalSize)
         }
     }
 }

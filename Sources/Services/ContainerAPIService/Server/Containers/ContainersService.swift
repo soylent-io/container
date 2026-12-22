@@ -44,10 +44,13 @@ public actor ContainersService {
         /// until its init process starts.
         var isIdle: Bool { snapshot.status == .stopped && client == nil }
 
+        var statusDescription: String { snapshot.status == .stopped && !isIdle ? "starting" : "\(snapshot.status)" }
+
         mutating func markIdle() {
             snapshot.status = .stopped
             snapshot.networks = []
             client = nil
+            run = nil
         }
 
         func getClient() throws -> RuntimeClient {
@@ -1180,6 +1183,12 @@ public actor ContainersService {
             )
         default:
             try await self.withContainerLock(id, isTeardown: true, logMetadata: ["acquirer": "\(#function)", "id": "\(id)"]) { context in
+                // It may have been started since: running, or bootstrapped and about to be.
+                if !force, let current = try? await self.getContainerState(id: id, context: context),
+                    current.snapshot.status != .stopped || (current.run != nil && current.run != state.run)
+                {
+                    throw ContainerizationError(.invalidState, message: "container \(id) is \(current.statusDescription) and can not be deleted")
+                }
                 try await self.cleanUp(id: id, context: context)
             }
         }
@@ -1437,8 +1446,7 @@ public actor ContainersService {
     static func checkMountsUpdatable(_ state: ContainerState, to mounts: [Filesystem], activeGuests: [ContainerState]) throws {
         let id = state.snapshot.id
         guard state.isIdle else {
-            let status = state.snapshot.status == .stopped ? "starting" : "\(state.snapshot.status)"
-            throw ContainerizationError(.invalidState, message: "container \(id) is \(status); it must be stopped to update its mounts")
+            throw ContainerizationError(.invalidState, message: "container \(id) is \(state.statusDescription); it must be stopped to update its mounts")
         }
         // Options compared as a set, without the default `rw`.
         func blockDevices(_ mounts: [Filesystem]) -> Set<String> {
