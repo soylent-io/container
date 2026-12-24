@@ -27,7 +27,7 @@ struct TestCLIMemoryReclaim {
             f.addCleanup { try? f.doRemove(c, force: true) }
             // Sample every second, and count the VM idle after 3 seconds.
             let args = [
-                "--memory", "1G", "--memory-reclaim", "idle",
+                "--memory", "1G", "--memory-reclaim", "balloon",
                 "-l", "\(ResourceLabelKeys.memoryReclaimSampleInterval)=1",
                 "-l", "\(ResourceLabelKeys.memoryReclaimIdleWindow)=3",
             ]

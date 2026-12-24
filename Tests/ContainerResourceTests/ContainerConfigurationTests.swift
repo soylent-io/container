@@ -76,21 +76,25 @@ struct ContainerConfigurationResourcesTests {
 struct ContainerConfigurationMemoryReclaimTests {
     @Test func roundTripsMemoryReclaim() throws {
         var config = makeTestConfiguration()
-        config.memoryReclaim = .idle
+        config.memoryReclaim = .balloon
         let data = try JSONEncoder().encode(config)
         let decoded = try JSONDecoder().decode(ContainerConfiguration.self, from: data)
-        #expect(decoded.memoryReclaim == .idle)
+        #expect(decoded.memoryReclaim == .balloon)
     }
 
     @Test func decodesMissingMemoryReclaimAsOff() throws {
         var config = makeTestConfiguration()
-        config.memoryReclaim = .idle
+        config.memoryReclaim = .balloon
         let data = try JSONEncoder().encode(config)
         var obj = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
         obj.removeValue(forKey: "memoryReclaim")
         let stripped = try JSONSerialization.data(withJSONObject: obj)
         let decoded = try JSONDecoder().decode(ContainerConfiguration.self, from: stripped)
         #expect(decoded.memoryReclaim == .off)
+
+        obj["memoryReclaim"] = "unknown"
+        let unknown = try JSONDecoder().decode(ContainerConfiguration.self, from: JSONSerialization.data(withJSONObject: obj))
+        #expect(unknown.memoryReclaim == .off)
     }
 }
 

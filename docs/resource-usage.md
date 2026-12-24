@@ -53,7 +53,7 @@ memory headroom for macOS and your other applications is a good practice.
 > [!WARNING]
 > Experimental, and only for Intel Macs with macOS 26 on which System Integrity Protection, the sealed system volume and AMFI are turned off. That removes core macOS security protections.
 
-With `--memory-reclaim report`, a container's VM tells macOS which memory it doesn't use, and macOS takes it when it needs some. Unlike `--memory-reclaim idle`, this also works while the container is busy, and no memory has to be given back: the guest just uses it again.
+With `--memory-reclaim report`, a container's VM tells macOS which memory it doesn't use, and macOS takes it when it needs some. Unlike `--memory-reclaim balloon`, this also works while the container is busy, and no memory has to be given back: the guest just uses it again.
 
 1. Install [virtualization-madv-free](https://github.com/soylent-io/virtualization-madv-free).
 2. Stop the services with `container system stop`, run `sudo /usr/local/bin/enable-free-page-reporting.sh`, and start them again with `container system start`. Repeat this after every update of `container`. The script signs `container-runtime-linux` with a private Apple entitlement, and `container-network-vmnet` to match it: without that, containers would have no network.
@@ -64,7 +64,7 @@ With `--memory-reclaim report`, a container's VM tells macOS which memory it doe
    memoryReclaim = "report"
    ```
 
-Without step 1 or 2, `report` works like `idle`, and the container's runtime logs a warning. If reporting fails only after the VM has started, the runtime logs a warning too, but the VM keeps its memory until it's started again. A custom kernel without `CONFIG_VIRTIO_BALLOON` never reports anything, without a warning.
+Without step 1 or 2, `report` works like `balloon`, and the container's runtime logs a warning. If reporting fails only after the VM has started, the runtime logs a warning too, but the VM keeps its memory until it's started again. A custom kernel without `CONFIG_VIRTIO_BALLOON` never reports anything, without a warning.
 
 - The VM's memory footprint falls only when macOS is short of memory, not when the container frees it.
 - File cache counts as used. Once the container has been idle for 5 minutes, the cache it hasn't used lately is dropped.

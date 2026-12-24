@@ -213,13 +213,13 @@ struct ConfigurationLoaderTests {
         try await TemporaryStorage.withTempDir { tempDir in
             let toml = """
                 [container]
-                memoryReclaim = "idle"
+                memoryReclaim = "balloon"
                 """
             let tmpFile = tempDir.appending("test.toml")
             try Self.writeToml(toml, to: tmpFile)
 
             let config: ContainerSystemConfig = try await ConfigurationLoader.load(configurationFiles: [tmpFile])
-            #expect(config.container.memoryReclaim == "idle")
+            #expect(config.container.memoryReclaim == "balloon")
             #expect(config.container.cpus == ContainerConfig.defaultCPUs)
         }
     }

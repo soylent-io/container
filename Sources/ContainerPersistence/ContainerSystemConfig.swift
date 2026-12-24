@@ -135,7 +135,7 @@ final public class ContainerConfig: Codable, Sendable {
     public let cpus: Int
     public let memory: MemorySize
     public let dns: ContainerDNSConfig?
-    /// The default for `--memory-reclaim`: off or idle.
+    /// The default for `--memory-reclaim`: off, balloon or report.
     public let memoryReclaim: String
 
     public init(

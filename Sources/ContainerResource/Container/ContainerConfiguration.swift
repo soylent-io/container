@@ -144,7 +144,8 @@ public struct ContainerConfiguration: Sendable, Codable {
         stopSignal = try container.decodeIfPresent(String.self, forKey: .stopSignal)
         maskedPaths = try container.decodeIfPresent([String].self, forKey: .maskedPaths)
         readonlyPaths = try container.decodeIfPresent([String].self, forKey: .readonlyPaths)
-        memoryReclaim = try container.decodeIfPresent(MemoryReclaim.self, forKey: .memoryReclaim) ?? .off
+        // A mode this version doesn't know counts as off: a container that can't be decoded is removed.
+        memoryReclaim = try container.decodeIfPresent(String.self, forKey: .memoryReclaim).flatMap(MemoryReclaim.init) ?? .off
         creationDate = try container.decodeIfPresent(Date.self, forKey: .creationDate) ?? Date(timeIntervalSince1970: 0)
     }
 
@@ -169,14 +170,14 @@ public struct ContainerConfiguration: Sendable, Codable {
         }
     }
 
-    /// When the runtime gives a container's unused memory back to the host.
+    /// How the runtime gives a container's unused memory back to the host.
     public enum MemoryReclaim: String, Sendable, Codable, CaseIterable {
         /// Never: the VM keeps all its memory.
         case off
         /// While the container is idle, through the VM's memory balloon.
-        case idle
+        case balloon
         /// The guest reports the memory it frees, and drops cold file cache while the container is idle.
-        /// Works like `idle` where free page reporting isn't available.
+        /// Works like `balloon` where free page reporting isn't available.
         case report
     }
 
