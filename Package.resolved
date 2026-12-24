@@ -15,7 +15,7 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/soylent-io/containerization.git",
       "state" : {
-        "revision" : "6847e77236a60fe3b0d3933c11d23f35a9cc80a4",
+        "revision" : "ed7a88a1d16f47efe36cffb0482a137f7502f13b",
         "version" : "0.60.1-multiarch.12"
       }
     },
