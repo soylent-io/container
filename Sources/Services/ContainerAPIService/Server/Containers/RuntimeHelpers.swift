@@ -57,7 +57,7 @@ struct RuntimeHelpers: Sendable {
 
     /// Runs `work`, which waits for `launchctl`, off the threads that run tasks: several helpers may be
     /// starting and exiting, for seconds, at the same time.
-    private static func offloaded(_ work: @escaping @Sendable () throws -> Void) async throws {
+    static func offloaded(_ work: @escaping @Sendable () throws -> Void) async throws {
         try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global().async { continuation.resume(with: Result { try work() }) }
         }

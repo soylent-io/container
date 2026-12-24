@@ -410,6 +410,26 @@ public actor ContainersService {
         }
     }
 
+    /// The attachments to network `id` of containers whose VM is running, also of those not started yet.
+    func attachments(to id: String) async -> [Attachment] {
+        var attachments = [Attachment]()
+        for state in self.containers.values {
+            guard let client = state.client else { continue }
+            var networks = state.snapshot.networks
+            let configuration = state.snapshot.configuration
+            if networks.isEmpty, configuration.networkContainer != nil || configuration.networks.contains(where: { $0.network == id }) {
+                // Not started yet, so only its runtime knows them.
+                do {
+                    networks = try await Timeout.abandon(after: .seconds(5)) { try await client.state().networks }
+                } catch {
+                    log.warning("failed to get a container's networks", metadata: ["id": "\(configuration.id)", "error": "\(error)"])
+                }
+            }
+            attachments += networks.filter { $0.network == id }
+        }
+        return attachments
+    }
+
     /// Execute an operation with the current container list while maintaining atomicity
     /// This prevents race conditions where containers are created during the operation
     /// The list includes deleted containers whose VM still holds their networks and volumes.

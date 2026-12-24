@@ -35,6 +35,12 @@ enum Variant: String, ExpressibleByArgument {
 
 extension NetworkMode: ExpressibleByArgument {}
 
+extension ReservedAttachment: ExpressibleByArgument {
+    public init?(argument: String) {
+        self.init(argument)
+    }
+}
+
 extension NetworkVmnetHelper {
     struct Start: AsyncParsableCommand {
         static let configuration = CommandConfiguration(
@@ -59,6 +65,9 @@ extension NetworkVmnetHelper {
 
         @Option(name: .customLong("subnet-v6"), help: "CIDR address for the IPv6 prefix")
         var ipv6Subnet: String?
+
+        @Option(name: .long, help: "Addresses a container still has from an earlier helper: <IPv4 address>,[<IPv6 address>],<hostname>")
+        var attached: [ReservedAttachment] = []
 
         @Option(name: .long, help: "Variant of the network helper to use.")
         var variant: Variant = {
@@ -100,7 +109,7 @@ extension NetworkVmnetHelper {
                 let serviceIdentifier = self.serviceIdentifier
 
                 let signal = try await NetworkLifecycle.run(network) {
-                    let service = try await DefaultNetworkService(network: network, log: log)
+                    let service = try await DefaultNetworkService(network: network, attached: attached, log: log)
                     let harness = NetworkHarness(service: service)
                     let xpc = XPCServer(
                         identifier: serviceIdentifier,

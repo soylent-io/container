@@ -27,11 +27,20 @@ public actor DefaultNetworkService: NetworkService {
     private let log: Logger
     private var allocator: AttachmentAllocator
     private var macAddresses: [UInt32: MACAddress]
+    /// Canonical hostnames whose addresses are only reserved: see `init`.
+    private var reservedHostnames: Set<String> = []
     private var allocationsBySession: [XPCServerSession: [(hostname: String, index: UInt32)]]
 
     /// Set up a network service for the specified network.
+    ///
+    /// - Parameters:
+    ///   - network: The network, which must be running.
+    ///   - attached: Addresses that containers still have from an earlier helper of the network. Each stays
+    ///     reserved until the container attaches again.
+    ///   - log: The destination for log messages.
     public init(
         network: any Network,
+        attached: [ReservedAttachment] = [],
         log: Logger
     ) async throws {
         guard let status = await network.status else {
@@ -45,6 +54,15 @@ public actor DefaultNetworkService: NetworkService {
         self.allocator = try AttachmentAllocator(lower: subnet.lower.value + 2, size: size)
         self.macAddresses = [:]
         self.allocationsBySession = [:]
+        for attachment in attached {
+            do {
+                try await allocator.allocate(
+                    hostname: attachment.hostname, index: attachment.ipv4Address.value, ipv6Address: attachment.ipv6Address)
+                reservedHostnames.insert(AttachmentOptions.canonicalHostname(attachment.hostname))
+            } catch {
+                log.warning("failed to keep an address reserved", metadata: ["attachment": "\(attachment)", "error": "\(error)"])
+            }
+        }
     }
 
     @Sendable
@@ -82,6 +100,12 @@ public actor DefaultNetworkService: NetworkService {
             throw ContainerizationError(.invalidArgument, message: "invalid aliases for \(hostname): \(error)")
         }
         let v6 = try Self.ipv6Address(requested: ipv6Address, macAddress: macAddress, subnet: status.ipv6Subnet)
+        let canonicalHostname = AttachmentOptions.canonicalHostname(hostname)
+        if reservedHostnames.contains(canonicalHostname), ipv4Address != nil || ipv6Address != nil {
+            // It may ask for other addresses than it had.
+            try await allocator.deallocate(hostname: hostname)
+            reservedHostnames.remove(canonicalHostname)
+        }
         let index = try await allocator.allocate(
             hostname: hostname,
             aliases: rules,
@@ -89,6 +113,7 @@ public actor DefaultNetworkService: NetworkService {
             ipv6Address: v6,
             ipv6Requested: ipv6Address != nil
         )
+        reservedHostnames.remove(canonicalHostname)
         let attachment = try makeAttachment(hostname: hostname, index: index, macAddress: macAddress, ipv6Address: v6, status: status)
         log.info(
             "allocated attachment",
