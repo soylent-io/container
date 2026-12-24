@@ -13,7 +13,7 @@ permissions:
 on:
   pull_request:
     branches:
-      - intel-host
+      - socktainer
   workflow_dispatch:
 
 jobs:

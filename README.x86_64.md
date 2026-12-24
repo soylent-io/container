@@ -52,7 +52,7 @@ These apply on Apple silicon too.
   helper stops the interface on every exit, within a few seconds.
 
 Which of these changes are offered upstream, and in which PRs:
-[upstream.md](https://github.com/soylent-io/containerization/blob/intel-host/openspec/reference/intel-host/upstream.md).
+[upstream.md](https://github.com/soylent-io/containerization/blob/socktainer/openspec/reference/intel-host/upstream.md).
 
 ## Build
 
@@ -76,4 +76,4 @@ Tags `<upstream version>-multiarch.N` (e.g. `1.7.1-multiarch.1`) run
 `.github/workflows/release-intel.yml`: `cluster-shim` on GitHub-hosted Ubuntu, the package on
 GitHub's `macos-15-intel` (Swift 6.3.3 from swift.org with Xcode's SDK), signed and notarized
 when the signing secrets are set, and a draft prerelease with the package. A push to
-`intel-host` builds unsigned, which fills the caches that tag runs restore.
+`socktainer` builds unsigned, which fills the caches that tag runs restore.
