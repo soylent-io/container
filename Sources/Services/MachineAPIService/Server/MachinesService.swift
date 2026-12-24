@@ -442,7 +442,7 @@ public actor MachinesService {
 
                 try await self.exitMonitor.registerProcess(
                     id: id,
-                    onExit: self.handleMachineExit
+                    onExit: { id, code in await self.handleMachineExit(id: id, cid: cid, code: code) }
                 )
 
                 state.snapshot.status = .running
@@ -512,19 +512,20 @@ public actor MachinesService {
             }
 
             try await self.client.stop(id: cid, opts: ContainerStopOptions(timeoutInSeconds: 10, signal: nil))
-            await self.handleMachineExit(id: id, code: nil, context: context)
+            await self.handleMachineExit(id: id, cid: cid, code: nil, context: context)
         }
     }
 
-    private func handleMachineExit(id: String, code: ExitStatus? = nil) async {
+    private func handleMachineExit(id: String, cid: String, code: ExitStatus?) async {
         await self.lock.withLock { [self] context in
-            await handleMachineExit(id: id, code: code, context: context)
+            await handleMachineExit(id: id, cid: cid, code: code, context: context)
         }
     }
 
-    private func handleMachineExit(id: String, code: ExitStatus?, context: AsyncLock.Context) async {
-        self.log.info("container exited for container machine \(id)")
-        guard var state = self.machines[id] else {
+    private func handleMachineExit(id: String, cid: String, code: ExitStatus?, context: AsyncLock.Context) async {
+        self.log.info("container \(cid) exited for container machine \(id)")
+        // The machine may have been started again, in a new container.
+        guard var state = self.machines[id], state.snapshot.containerId == cid else {
             return
         }
         state.snapshot.status = .stopped

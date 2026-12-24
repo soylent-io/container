@@ -35,6 +35,8 @@ public actor ContainersService {
     struct ContainerState {
         var snapshot: ContainerSnapshot
         var client: RuntimeClient? = nil
+        /// Identifies the run since the last bootstrap.
+        var run: UUID? = nil
 
         func getClient() throws -> RuntimeClient {
             guard let client else {
@@ -440,12 +442,14 @@ public actor ContainersService {
                 )
                 try await runtimeClient.bootstrap(stdio: stdio, networkBootstrapInfos: networkBootstrapInfos, dynamicEnv: dynamicEnv)
 
+                let run = UUID()
                 try await self.exitMonitor.registerProcess(
                     id: id,
-                    onExit: self.handleContainerExit
+                    onExit: { id, code in try await self.handleContainerExit(id: id, run: run, code: code) }
                 )
 
                 state.client = runtimeClient
+                state.run = run
                 await self.setContainerState(id, state, context: context)
             } catch {
                 let label = Self.fullLaunchdServiceLabel(
@@ -527,13 +531,14 @@ public actor ContainersService {
             }
 
             let client = try state.getClient()
-            try await client.startProcess(processID)
-
             guard isInit else {
+                try await client.startProcess(processID)
                 return
             }
 
             do {
+                try await client.startProcess(processID)
+
                 let log = self.log
                 let waitFunc: ExitMonitor.WaitHandler = {
                     log.info("registering container with exit monitor")
@@ -555,8 +560,9 @@ public actor ContainersService {
                 state.snapshot.startedDate = Date()
                 await self.setContainerState(id, state, context: context)
             } catch {
-                await self.exitMonitor.stopTracking(id: id)
                 try? await client.stop(options: ContainerStopOptions.default)
+                // Not left bootstrapped: a stop wouldn't change that, and a new start would skip the bootstrap.
+                try? await self.handleContainerExit(id: id, run: state.run, code: nil, context: context)
                 throw error
             }
         }
@@ -592,7 +598,7 @@ public actor ContainersService {
         // container's init process, follow up with the same API-server cleanup
         // that `stop` performs.
         if processID == id, (try? Signal(signal)) == .kill {
-            try await handleContainerExit(id: id)
+            try await handleContainerExit(id: id, run: state.run)
         }
     }
 
@@ -638,7 +644,7 @@ public actor ContainersService {
                 throw err
             }
         }
-        try await handleContainerExit(id: id)
+        try await handleContainerExit(id: id, run: state.run)
     }
 
     public func dial(id: String, port: UInt32) async throws -> FileHandle {
@@ -971,13 +977,13 @@ public actor ContainersService {
         try await client.clean(id: id)
     }
 
-    private func handleContainerExit(id: String, code: ExitStatus? = nil) async throws {
+    private func handleContainerExit(id: String, run: UUID?, code: ExitStatus? = nil) async throws {
         try await self.lock.withLock(logMetadata: ["acquirer": "\(#function)", "id": "\(id)"]) { [self] context in
-            try await handleContainerExit(id: id, code: code, context: context)
+            try await handleContainerExit(id: id, run: run, code: code, context: context)
         }
     }
 
-    private func handleContainerExit(id: String, code: ExitStatus?, context: AsyncLock.Context) async throws {
+    private func handleContainerExit(id: String, run: UUID?, code: ExitStatus?, context: AsyncLock.Context) async throws {
         if let code {
             self.log.info(
                 "handling container exit",
@@ -990,7 +996,8 @@ public actor ContainersService {
         var state: ContainerState
         do {
             state = try self.getContainerState(id: id, context: context)
-            if state.snapshot.status == .stopped {
+            // Its client is gone if this was handled, and another run if it was started again since.
+            if state.client == nil || state.run != run {
                 return
             }
         } catch {
@@ -1045,6 +1052,7 @@ public actor ContainersService {
         state.snapshot.status = .stopped
         state.snapshot.networks = []
         state.client = nil
+        state.run = nil
         await self.setContainerState(id, state, context: context)
 
         let options = try getContainerCreationOptions(id: id)
