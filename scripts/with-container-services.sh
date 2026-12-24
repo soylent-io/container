@@ -139,6 +139,7 @@ if [[ ! -x "$CONTAINER" ]]; then
 fi
 
 STARTED=false
+LINK_DIR=""
 
 # Stops the services however the script ends, and keeps the exit status.
 cleanup() {
@@ -147,6 +148,10 @@ cleanup() {
     if $STARTED; then
         echo "Ensuring container services are stopped after the command..."
         "$SCRIPT_DIR/ensure-container-stopped.sh"
+    fi
+    if [[ -n "$LINK_DIR" ]]; then
+        rm -f "$LINK_DIR/data"
+        rmdir "$LINK_DIR"
     fi
     exit $status
 }
@@ -169,6 +174,15 @@ if [[ -n "$APP_ROOT" ]]; then
             find "$APP_ROOT" -mindepth 1 -maxdepth 1 ! -name kernels -exec rm -rf {} + || exit $?
             ;;
     esac
+
+    # The services create unix sockets there, whose paths can have at most 103 bytes. This is the longest.
+    SOCKET="$APP_ROOT/cluster-hoststore.sock"
+    if [[ $(printf %s "$SOCKET" | wc -c) -gt 103 ]]; then
+        LINK_DIR="$(mktemp -d /tmp/container.XXXXXX)" || exit $?
+        ln -s "$(cd "$APP_ROOT" && pwd)" "$LINK_DIR/data" || exit $?
+        echo "Using $LINK_DIR/data for $APP_ROOT, whose path is too long for sockets."
+        APP_ROOT="$LINK_DIR/data"
+    fi
 fi
 
 CLI_ARGS=()
