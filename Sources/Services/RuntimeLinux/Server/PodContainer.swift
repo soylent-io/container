@@ -120,8 +120,8 @@ struct PodContainer: Sendable {
     /// Asks the VM's balloon to leave the guest `target` bytes. Does nothing without a balloon.
     func setMemoryTarget(_ target: UInt64) async throws {
         try await pod.withVirtualMachineInstance { vm in
-            // Only VZ VMs have a memory balloon.
-            guard let vm = vm as? VZVirtualMachineInstance else { return }
+            // Only VZ VMs have a memory balloon, and not with free page reporting.
+            guard let vm = vm as? VZVirtualMachineInstance, await vm.memoryBalloonTarget() != nil else { return }
             try await vm.setTargetVirtualMachineMemory(size: target)
         }
     }

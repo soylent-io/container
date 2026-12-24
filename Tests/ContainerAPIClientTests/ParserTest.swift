@@ -1491,6 +1491,7 @@ struct ParserTest {
     @Test func memoryReclaimParsesModes() throws {
         #expect(try Parser.memoryReclaim("off") == .off)
         #expect(try Parser.memoryReclaim("idle") == .idle)
+        #expect(try Parser.memoryReclaim("report") == .report)
         #expect(throws: ContainerizationError.self) { try Parser.memoryReclaim("always") }
     }
 

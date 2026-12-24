@@ -310,7 +310,7 @@ public struct Flags {
         @Option(
             name: .customLong("memory-reclaim"),
             help: .init(
-                "When to give memory the container doesn't use back to the host: off or idle (default: container.memoryReclaim system property, else off)",
+                "When to give memory the container doesn't use back to the host: off, idle or report (default: container.memoryReclaim system property, else off)",
                 valueName: "mode"
             )
         )

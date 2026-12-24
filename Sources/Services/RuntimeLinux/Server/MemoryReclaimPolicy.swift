@@ -39,13 +39,19 @@ struct MemoryReclaimPolicy: Sendable, Equatable {
     var slackFraction: Double = 0.25
     /// Refaults per sample above which the VM is busy. A few are expected after shrinking evicts cache.
     var maxIdleRefaults: UInt64 = 256
+    /// The least file cache worth dropping from a container.
+    var minCacheDrop: UInt64 = 16 << 20
+    /// The most file cache to drop from a container per sample, so that dropping ends soon after an idle period.
+    var maxCacheDrop: UInt64 = 256 << 20
 
-    /// A container's cumulative counters.
+    /// A container's readings. All but the file cache only grow.
     struct Counters: Sendable, Equatable {
         /// CPU time used.
         var cpuUsageUsec: UInt64
         /// Working set refaults, anonymous and file.
         var refaults: UInt64
+        /// File cache not used lately.
+        var inactiveFileBytes: UInt64 = 0
     }
 
     /// A reading of the VM.
@@ -76,7 +82,11 @@ struct MemoryReclaimPolicy: Sendable, Equatable {
     struct State: Sendable, Equatable {
         var previous: Sample?
         /// When the VM became idle, or `nil` while it's busy.
-        var idleSince: Duration?
+        var idleSince: Duration? {
+            didSet { cacheToDrop = nil }
+        }
+        /// File cache still to drop from each container, while dropping.
+        var cacheToDrop: [String: UInt64]?
     }
 
     enum Decision: Sendable, Equatable {
@@ -84,32 +94,73 @@ struct MemoryReclaimPolicy: Sendable, Equatable {
         case set(target: UInt64, reason: String)
     }
 
+    private enum Activity {
+        case busy(reason: String)
+        /// Not idle for long enough yet.
+        case quiet
+        case idle(Sample)
+    }
+
     private static let mib: UInt64 = 1 << 20
 
-    func headroom(_ memory: Memory) -> UInt64 {
-        max(minHeadroom, UInt64(Double(memory.size) * headroomFraction))
+    func headroom(size: UInt64) -> UInt64 {
+        max(minHeadroom, UInt64(Double(size) * headroomFraction))
     }
 
     /// The decision for `sample`, or for a failed sample if `nil`. `execSessions` counts the exec
     /// sessions running in the VM.
     func step(_ state: inout State, sample: Sample?, execSessions: Int, memory: Memory) -> Decision {
+        switch activity(&state, sample: sample, execSessions: execSessions, headroom: headroom(size: memory.size)) {
+        case .busy(let reason):
+            return memory.target == memory.ceiling ? .keep : .set(target: memory.ceiling, reason: reason)
+        case .quiet:
+            return clamp(memory)
+        case .idle(let sample):
+            return shrink(sample, memory: memory)
+        }
+    }
+
+    /// File cache to drop from each container, for a guest that reports its free memory itself: all that wasn't
+    /// used lately when the idle window ended, spread over samples. Then nothing for another `idleWindow`.
+    func cacheToDrop(_ state: inout State, sample: Sample?, execSessions: Int, size: UInt64) -> [String: UInt64] {
+        guard case .idle(let sample) = activity(&state, sample: sample, execSessions: execSessions, headroom: headroom(size: size)) else {
+            return [:]
+        }
+        let cold = sample.containers.mapValues(\.inactiveFileBytes).filter { $0.value >= minCacheDrop }
+        // No more than was cold at first, nor what the container uses again since.
+        let left = (state.cacheToDrop ?? cold).reduce(into: [:]) { $0[$1.key] = min($1.value, cold[$1.key] ?? 0) }.filter { $0.value > 0 }
+        let drop = left.mapValues { min($0, maxCacheDrop) }
+        let rest = left.filter { $0.value > maxCacheDrop }.mapValues { $0 - maxCacheDrop }
+        if rest.isEmpty {
+            state.idleSince = sample.time
+        } else {
+            state.cacheToDrop = rest
+        }
+        return drop
+    }
+
+    /// Updates `state` with `sample` and tells whether the VM has been idle for `idleWindow`.
+    private func activity(_ state: inout State, sample: Sample?, execSessions: Int, headroom: UInt64) -> Activity {
         let previous = state.previous
         state.previous = sample
-        guard let sample else {
-            return busy(&state, memory: memory, reason: "no sample")
+        func busy(_ reason: String) -> Activity {
+            state.idleSince = nil
+            return .busy(reason: reason)
         }
-        let headroom = headroom(memory)
+        guard let sample else {
+            return busy("no sample")
+        }
         if execSessions > 0 {
-            return busy(&state, memory: memory, reason: "\(execSessions) exec sessions running")
+            return busy("\(execSessions) exec sessions running")
         }
         // Shrinking leaves the headroom available; only a dip well below it counts as pressure.
         if sample.memAvailableBytes < headroom / 2 {
-            return busy(&state, memory: memory, reason: "MemAvailable \(sample.memAvailableBytes) is below half the headroom \(headroom)")
+            return busy("MemAvailable \(sample.memAvailableBytes) is below half the headroom \(headroom)")
         }
         guard let previous, sample.time > previous.time else {
             // Nothing to compare with yet.
             state.idleSince = nil
-            return clamp(memory)
+            return .quiet
         }
         // Compare only containers in both samples: one that joined or left the pod isn't activity.
         var cpuUsec: UInt64 = 0
@@ -121,17 +172,22 @@ struct MemoryReclaimPolicy: Sendable, Equatable {
         }
         let cpu = Double(cpuUsec) / ((sample.time - previous.time) / .microseconds(1))
         if cpu >= idleCPU {
-            return busy(&state, memory: memory, reason: "CPU at \(Int(cpu * 100))% of a core")
+            return busy("CPU at \(Int(cpu * 100))% of a core")
         }
         if refaults > maxIdleRefaults {
-            return busy(&state, memory: memory, reason: "\(refaults) refaults")
+            return busy("\(refaults) refaults")
         }
 
         let idleSince = state.idleSince ?? previous.time
-        state.idleSince = idleSince
-        guard sample.time - idleSince >= idleWindow else {
-            return clamp(memory)
+        if state.idleSince == nil {
+            state.idleSince = idleSince
         }
+        return sample.time - idleSince >= idleWindow ? .idle(sample) : .quiet
+    }
+
+    /// The next target of an idle VM.
+    private func shrink(_ sample: Sample, memory: Memory) -> Decision {
+        let headroom = headroom(size: memory.size)
         // Wait for the balloon to reach the last target: until then MemAvailable overstates what's spare.
         guard memory.target <= memory.ceiling, sample.balloonBytes >= memory.size - min(memory.size, memory.target) else {
             return clamp(memory)
@@ -151,15 +207,6 @@ struct MemoryReclaimPolicy: Sendable, Equatable {
             target: target,
             reason: "\(why): MemAvailable \(sample.memAvailableBytes), anon \(sample.anonBytes), used \(used), floor \(floor)"
         )
-    }
-
-    /// Ends an idle period and moves the target back to the ceiling.
-    private func busy(_ state: inout State, memory: Memory, reason: String) -> Decision {
-        state.idleSince = nil
-        guard memory.target != memory.ceiling else {
-            return .keep
-        }
-        return .set(target: memory.ceiling, reason: reason)
     }
 
     /// Moves a target above the ceiling down to it.

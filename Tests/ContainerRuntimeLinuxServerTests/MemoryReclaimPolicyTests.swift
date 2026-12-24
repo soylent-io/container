@@ -68,7 +68,7 @@ struct MemoryReclaimPolicyTests {
         // The balloon took it. With less than a step to spare, the next step takes it all, down to the headroom.
         let available: UInt64 = 300 * mib
         let decision = policy.step(&state, sample: sample(40, available: available, target: first), execSessions: 0, memory: memory(target: first))
-        let headroom = policy.headroom(memory())
+        let headroom = policy.headroom(size: size)
         guard case .set(let second, _) = decision else {
             Issue.record("expected a second shrink, got \(decision)")
             return
@@ -98,6 +98,40 @@ struct MemoryReclaimPolicyTests {
             target = decision.target ?? target
         }
         return target
+    }
+
+    @Test func dropsColdFileCacheWhileIdle() {
+        func sample(_ seconds: Int64, cache: UInt64 = 300, cpuUsec: UInt64 = 0) -> MemoryReclaimPolicy.Sample {
+            var sample = self.sample(seconds, cpuUsec: cpuUsec)
+            sample.containers["c"]!.inactiveFileBytes = cache * mib
+            sample.containers["small"] = .init(cpuUsageUsec: 0, refaults: 0, inactiveFileBytes: 15 * mib)
+            return sample
+        }
+        var state = MemoryReclaimPolicy.State()
+        for t in stride(from: Int64(0), through: 20, by: 10) {
+            #expect(policy.cacheToDrop(&state, sample: sample(t), execSessions: 0, size: size).isEmpty)
+        }
+        #expect(policy.cacheToDrop(&state, sample: sample(30), execSessions: 0, size: size) == ["c": 256 * mib])
+        #expect(policy.cacheToDrop(&state, sample: sample(40, cache: 200), execSessions: 0, size: size) == ["c": 44 * mib])
+        // Not again before another idle window.
+        #expect(policy.cacheToDrop(&state, sample: sample(50), execSessions: 0, size: size).isEmpty)
+        // The container uses most of it again after the first step.
+        state = .init()
+        for t in stride(from: Int64(0), through: 30, by: 10) {
+            _ = policy.cacheToDrop(&state, sample: sample(t, cache: 900), execSessions: 0, size: size)
+        }
+        #expect(policy.cacheToDrop(&state, sample: sample(40, cache: 100), execSessions: 0, size: size) == ["c": 100 * mib])
+        #expect(policy.cacheToDrop(&state, sample: sample(50, cache: 900), execSessions: 0, size: size).isEmpty)
+        // Activity in the middle of dropping ends it.
+        state = .init()
+        for t in stride(from: Int64(0), through: 20, by: 10) {
+            _ = policy.cacheToDrop(&state, sample: sample(t), execSessions: 0, size: size)
+        }
+        #expect(!policy.cacheToDrop(&state, sample: sample(30), execSessions: 0, size: size).isEmpty)
+        // Any activity starts the idle window over.
+        #expect(policy.cacheToDrop(&state, sample: sample(80, cpuUsec: 5_000_000), execSessions: 0, size: size).isEmpty)
+        #expect(policy.cacheToDrop(&state, sample: sample(90, cpuUsec: 5_000_000), execSessions: 0, size: size).isEmpty)
+        #expect(policy.cacheToDrop(&state, sample: sample(120, cpuUsec: 5_000_000), execSessions: 1, size: size).isEmpty)
     }
 
     @Test func settlesAtMeasuredUsePlusHeadroom() {
@@ -159,7 +193,7 @@ struct MemoryReclaimPolicyTests {
     @Test func toleratesSmallDipsBelowTheHeadroom() {
         // After shrinking, MemAvailable sits near the headroom; a dip under it is not pressure.
         let shrunk = 512 * mib
-        let headroom = policy.headroom(memory())
+        let headroom = policy.headroom(size: size)
         var state = MemoryReclaimPolicy.State(previous: sample(0, target: shrunk), idleSince: .seconds(0))
         let dip = sample(10, available: headroom - 4 * mib, target: shrunk)
         #expect(policy.step(&state, sample: dip, execSessions: 0, memory: memory(target: shrunk)) == .keep)

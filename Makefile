@@ -270,6 +270,8 @@ $(STAGING_DIR):
 
 	@echo Install update script
 	@install scripts/update-container.sh "$(join $(STAGING_DIR), bin/update-container.sh)"
+	@echo Install free page reporting script
+	@install scripts/enable-free-page-reporting.sh "$(join $(STAGING_DIR), bin/enable-free-page-reporting.sh)"
 	@echo Install uninstaller script
 	@install scripts/uninstall-container.sh "$(join $(STAGING_DIR), bin/uninstall-container.sh)"
 

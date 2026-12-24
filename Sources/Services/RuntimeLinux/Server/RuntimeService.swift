@@ -61,6 +61,8 @@ public actor RuntimeService {
     /// Idle memory reclaim for the pod's VM, while the container runs. Only the pod's owner reclaims.
     private var memoryReclaimTask: Task<Void, Never>? = nil
     private var memoryReclaimState = MemoryReclaimPolicy.State()
+    /// Set while the pod's VM reports its free memory (`--memory-reclaim report`).
+    private var freePageReporting: VZFreePageReporting?
     /// Exec sessions running in the pod. Guests count theirs in their host's service.
     private var podExecSessions = 0
     /// Guests added to this service's pod and not stopped yet. The VM runs until they and the owner stop.
@@ -221,6 +223,8 @@ public actor RuntimeService {
                 logger: self.log
             )
 
+            let reporting = await self.makeFreePageReporting(config)
+
             let networkBootstrapInfos = try message.networkBootstrapInfos()
 
             var sessions: [XPCClientSession] = []
@@ -338,6 +342,9 @@ public actor RuntimeService {
                 #if os(macOS)
                 // Lets containers joining with `--network container:<id>` be added to the running VM.
                 podConfig.extensions.append(VZVirtioFSHotplug())
+                if let reporting {
+                    podConfig.extensions.append(reporting)
+                }
                 #endif
             }
             try await pod.addContainer(id, rootfs: rootfs) { czConfig in
@@ -1198,9 +1205,24 @@ public actor RuntimeService {
         return policy
     }
 
+    /// The device through which the pod's VM reports its free memory, if the container asked for it and it's available.
+    private func makeFreePageReporting(_ config: ContainerConfiguration) -> VZFreePageReporting? {
+        self.freePageReporting = nil
+        guard config.memoryReclaim == .report else {
+            return nil
+        }
+        do {
+            try VZFreePageReporting.checkAvailability()
+            self.freePageReporting = VZFreePageReporting(logger: self.log)
+        } catch {
+            self.log.warning("reclaiming memory only while the container is idle", metadata: ["reason": "\(error)"])
+        }
+        return self.freePageReporting
+    }
+
     /// Starts sampling the VM for idle memory reclaim, if the container asked for it and owns the pod.
     private func startMemoryReclaim() {
-        guard self.memoryReclaimTask == nil, let info = try? self.getContainer(), info.config.memoryReclaim == .idle else {
+        guard self.memoryReclaimTask == nil, let info = try? self.getContainer(), info.config.memoryReclaim != .off else {
             return
         }
         guard self.host == nil else {
@@ -1292,6 +1314,15 @@ public actor RuntimeService {
         }
         // An exec session makes the VM busy whatever the sample says: don't wait for one.
         let sample = self.podExecSessions > 0 ? nil : await Self.sampleMemory(info.container, start: start, log: self.log)
+        if let reporting = self.freePageReporting {
+            guard reporting.statistics.stopReason == nil else {
+                self.log.warning("the guest no longer reports free memory: stopping memory reclaim")
+                self.cancelMemoryReclaim()
+                return
+            }
+            await self.dropIdleFileCache(policy: policy, sample: sample, info: info)
+            return
+        }
         await self.lock.withLock { [self] _ in
             // setMemory may have run, or the VM stopped, while sampling.
             guard await self.vmRunsUnpaused, await self.memoryReclaimTask != nil else {
@@ -1317,6 +1348,26 @@ public actor RuntimeService {
                 )
             } catch {
                 self.log.warning("memory reclaim failed to set the VM's memory target", metadata: ["error": "\(error)"])
+            }
+        }
+    }
+
+    /// Drops the file cache that an idle VM's containers haven't used lately. The guest then reports it as free.
+    /// Slow, so without `lock`.
+    private func dropIdleFileCache(policy: MemoryReclaimPolicy, sample: MemoryReclaimPolicy.Sample?, info: ContainerInfo) async {
+        let size = PodContainer.memoryTarget(forLimit: info.config.resources.memoryInBytes)
+        let drop = policy.cacheToDrop(&self.memoryReclaimState, sample: sample, execSessions: self.podExecSessions, size: size)
+        for (id, bytes) in drop {
+            guard self.podExecSessions == 0, self.vmRunsUnpaused, self.memoryReclaimTask != nil else {
+                return
+            }
+            do {
+                try await info.container.pod.reclaimContainerMemory(id, bytes: bytes)
+                self.log.info("dropped idle file cache", metadata: ["container": "\(id)", "bytes": "\(bytes)"])
+            } catch {
+                // The guest dropped less than asked, or the container is gone. Wait for another idle window.
+                self.memoryReclaimState.cacheToDrop?[id] = 0
+                self.log.info("failed to drop all idle file cache", metadata: ["container": "\(id)", "bytes": "\(bytes)", "error": "\(error)"])
             }
         }
     }
@@ -1351,7 +1402,9 @@ public actor RuntimeService {
             guard let cpu = stat.cpu, let memory = stat.memory else {
                 return nil
             }
-            sample.containers[stat.id] = .init(cpuUsageUsec: cpu.usageUsec, refaults: memory.workingsetRefaultAnon + memory.workingsetRefaultFile)
+            sample.containers[stat.id] = .init(
+                cpuUsageUsec: cpu.usageUsec, refaults: memory.workingsetRefaultAnon + memory.workingsetRefaultFile,
+                inactiveFileBytes: memory.inactiveFile)
             sample.anonBytes += memory.anon
         }
         return sample

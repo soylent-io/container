@@ -48,6 +48,28 @@ RAM, macOS swaps out less-used pages — applications keep running, but performa
 degrades and becomes limited by disk I/O as swapping increases. Leaving some CPU and
 memory headroom for macOS and your other applications is a good practice.
 
+## Let containers report free memory
+
+> [!WARNING]
+> Experimental, and only for Intel Macs with macOS 26 on which System Integrity Protection, the sealed system volume and AMFI are turned off. That removes core macOS security protections.
+
+With `--memory-reclaim report`, a container's VM tells macOS which memory it doesn't use, and macOS takes it when it needs some. Unlike `--memory-reclaim idle`, this also works while the container is busy, and no memory has to be given back: the guest just uses it again.
+
+1. Install [virtualization-madv-free](https://github.com/soylent-io/virtualization-madv-free).
+2. Run `sudo /usr/local/bin/enable-free-page-reporting.sh`, now and after every update of `container`. It signs `container-runtime-linux` with a private Apple entitlement.
+3. Start containers with `--memory-reclaim report`, or make it the default in [`config.toml`](./container-system-config.md):
+
+   ```toml
+   [container]
+   memoryReclaim = "report"
+   ```
+
+Without step 1 or 2, `report` works like `idle`, and the container's runtime logs a warning. If reporting fails only after the VM has started, the runtime logs a warning too, but the VM keeps its memory until it's started again. A custom kernel without `CONFIG_VIRTIO_BALLOON` never reports anything, without a warning.
+
+- The VM's memory footprint falls only when macOS is short of memory, not when the container frees it.
+- File cache counts as used. Once the container has been idle for 5 minutes, the cache it hasn't used lately is dropped.
+- The VM has no memory balloon, so `container update --memory` changes only the container's limit.
+
 ## Monitor container resource usage
 
 The `container stats` command displays real-time resource usage statistics for your running containers, similar to the `top` command for processes. This is useful for:

@@ -169,12 +169,15 @@ public struct ContainerConfiguration: Sendable, Codable {
         }
     }
 
-    /// When the runtime gives a container's unused memory back to the host, through the VM's memory balloon.
+    /// When the runtime gives a container's unused memory back to the host.
     public enum MemoryReclaim: String, Sendable, Codable, CaseIterable {
         /// Never: the VM keeps all its memory.
         case off
-        /// While the container is idle.
+        /// While the container is idle, through the VM's memory balloon.
         case idle
+        /// The guest reports the memory it frees, and drops cold file cache while the container is idle.
+        /// Works like `idle` where free page reporting isn't available.
+        case report
     }
 
     /// Resources like cpu, memory, and storage quota.
