@@ -198,11 +198,7 @@ extension RuntimeClient {
         do {
             try await self.client.send(request)
         } catch {
-            throw ContainerizationError(
-                .internalError,
-                message: "failed to stop container \(self.id)",
-                cause: error
-            )
+            throw ContainerizationError(wrapping: error, message: "failed to stop container \(self.id)")
         }
     }
 

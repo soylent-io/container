@@ -155,15 +155,10 @@ public actor ContainersService {
             Set([id, other, self.containers[id]?.snapshot.configuration.networkContainer].compactMap { $0 })
         }
 
-        // Not the ticket for the lock, which a rename may replace.
-        let teardown = isTeardown ? self.containerLocks.request([]) : nil
-        if let teardown {
-            self.teardowns[teardown] = id
-        }
+        let teardown = isTeardown ? self.beginTeardown(of: id) : nil
         defer {
             if let teardown {
-                self.teardowns[teardown] = nil
-                self.containerLocks.release(teardown)
+                self.endTeardown(teardown)
             }
         }
 
@@ -183,6 +178,19 @@ public actor ContainersService {
             self.containerLocks.release(ticket)
         }
         return try await body(ticket)
+    }
+
+    /// Lets others wait for a teardown of container `id`: see `withReservation`.
+    private func beginTeardown(of id: String) -> ContainerLocks.Ticket {
+        // Not the ticket for the lock, which a rename may replace.
+        let teardown = self.containerLocks.request([])
+        self.teardowns[teardown] = id
+        return teardown
+    }
+
+    private func endTeardown(_ teardown: ContainerLocks.Ticket) {
+        self.teardowns[teardown] = nil
+        self.containerLocks.release(teardown)
     }
 
     private func acquire(_ ids: Set<String>, after predecessors: Set<ContainerLocks.Ticket> = []) async -> ContainerLocks.Ticket {
@@ -713,13 +721,14 @@ public actor ContainersService {
             }
 
             let client = try state.getClient()
-            try await client.startProcess(processID)
-
             guard isInit else {
+                try await client.startProcess(processID)
                 return
             }
 
             do {
+                try await client.startProcess(processID)
+
                 let log = self.log
                 let waitFunc: ExitMonitor.WaitHandler = {
                     log.info("registering container with exit monitor")
@@ -741,11 +750,27 @@ public actor ContainersService {
                 state.snapshot.startedDate = Date()
                 await self.setContainerState(id, state, context: context)
             } catch {
-                await self.exitMonitor.stopTracking(id: id)
-                try? await client.stop(options: ContainerStopOptions.default)
+                await self.tearDownFailedStart(id: id, client: client, run: state.run, context: context)
                 throw error
             }
         }
+    }
+
+    /// Stops a container whose init process failed to start, so that it isn't left bootstrapped: that would
+    /// refuse a rename.
+    private func tearDownFailedStart(id: String, client: RuntimeClient, run: UUID?, context: ContainerLocks.Ticket) async {
+        let teardown = self.beginTeardown(of: id)
+        defer { self.endTeardown(teardown) }
+        do {
+            try await client.stop(options: .default)
+        } catch let error as ContainerizationError where error.code == .interrupted {
+            // Its helper is gone.
+        } catch {
+            // Its process may still run in a VM that others use. A later stop tries again.
+            self.log.error("failed to stop a container that failed to start", metadata: ["id": "\(id)", "error": "\(error)"])
+            return
+        }
+        try? await self.handleContainerExit(id: id, run: run, code: nil, context: context)
     }
 
     /// Pause a running container.
@@ -1608,7 +1633,7 @@ public actor ContainersService {
         do {
             state = try self.getContainerState(id: id, context: context)
             // The container may have been started again since `run` ended.
-            if state.snapshot.status == .stopped || state.run != run {
+            if state.isIdle || state.run != run {
                 return
             }
         } catch {

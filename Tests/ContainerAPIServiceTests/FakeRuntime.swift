@@ -51,7 +51,7 @@ actor FakeRuntime {
     private var running: Set<Run> = []
     private var exits: [Run: [CheckedContinuation<Void, Never>]] = [:]
     private var held: [Step: [CheckedContinuation<Void, Never>]] = [:]
-    private var failing: Set<Step> = []
+    private var failing: [Step: ContainerizationError.Code] = [:]
 
     /// Makes `step` wait for `release`.
     func hold(_ step: Step) {
@@ -74,8 +74,8 @@ actor FakeRuntime {
     }
 
     /// Makes the next `step` fail.
-    func fail(_ step: Step) {
-        failing.insert(step)
+    func fail(_ step: Step, _ code: ContainerizationError.Code = .internalError) {
+        failing[step] = code
     }
 
     /// Ends the init process of container `id`.
@@ -93,8 +93,8 @@ actor FakeRuntime {
         if held[step] != nil {
             await withCheckedContinuation { held[step]?.append($0) }
         }
-        if failing.remove(step) != nil {
-            throw ContainerizationError(.internalError, message: "failed \(step)")
+        if let code = failing.removeValue(forKey: step) {
+            throw ContainerizationError(code, message: "failed \(step)")
         }
     }
 

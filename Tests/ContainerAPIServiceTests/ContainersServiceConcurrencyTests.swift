@@ -555,6 +555,40 @@ struct ContainersServiceConcurrencyTests {
         }
     }
 
+    /// Its process may still run, so it isn't reported stopped, and can be stopped later.
+    @Test
+    func failedStartWhoseStopFailsKeepsHelper() async throws {
+        try await Self.withHost("a") { host in
+            await host.runtime.fail(.state("a"))
+            await host.runtime.fail(.stop("a"))
+            await #expect(throws: (any Error).self) { try await host.start("a") }
+            #expect(await host.runtime.helpers == ["a"])
+            await Fixture.expectError(.invalidState) { try await host.service.rename(id: "a", newId: "b") }
+
+            try await host.stop("a")
+            #expect(await host.runtime.helpers.isEmpty)
+            try await host.service.rename(id: "a", newId: "b")
+        }
+    }
+
+    @Test
+    func deleteWaitsForFailedStartOfAutoRemoved() async throws {
+        try await Self.withHost("a") { host in
+            try host.autoRemove("a")
+            await host.runtime.fail(.start("a", "a"))
+            await host.runtime.hold(.deregister("a"))
+            let start = Operation { try await host.start("a") }
+            try await host.reached(.deregister("a"))
+            let delete = Operation { try await host.service.delete(id: "a", force: false) }
+            #expect(try await delete.isBlocked())
+
+            await host.runtime.releaseAll()
+            await #expect(throws: (any Error).self) { try await start.value() }
+            try await delete.value()
+            #expect(!FileManager.default.fileExists(atPath: host.bundle("a").path))
+        }
+    }
+
     @Test(arguments: ["a", "guest"])
     func failedStartReleasesEverything(id: String) async throws {
         let configurations = [
@@ -568,6 +602,26 @@ struct ContainersServiceConcurrencyTests {
 
             // It is stopped, not starting, and starts again.
             try await Operation { try await host.service.rename(id: id, newId: "renamed") }.value()
+            try await Operation { try await host.start("renamed") }.value()
+            try await host.stop("renamed")
+
+            for step in [FakeRuntime.Step.start("renamed", "renamed"), .state("renamed")] {
+                await host.runtime.fail(step)
+                await #expect(throws: (any Error).self) { try await host.start("renamed") }
+                #expect(await host.runtime.helpers == ["pod"])
+            }
+            try await Operation { try await host.start("renamed") }.value()
+            try await host.stop("renamed")
+
+            // Stopped before its process starts.
+            try await host.bootstrap("renamed")
+            try await host.stop("renamed")
+            #expect(await host.runtime.helpers == ["pod"])
+
+            // Its helper is gone.
+            await host.runtime.fail(.start("renamed", "renamed"), .interrupted)
+            await host.runtime.fail(.stop("renamed"), .interrupted)
+            await #expect(throws: (any Error).self) { try await host.start("renamed") }
             try await Operation { try await host.start("renamed") }.value()
             try await host.stop("renamed")
 
