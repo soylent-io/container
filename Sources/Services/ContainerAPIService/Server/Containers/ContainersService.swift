@@ -218,6 +218,53 @@ public actor ContainersService {
         }
     }
 
+    /// The attachments to network `id` of containers whose VM is running, also of those not started yet.
+    func attachments(to id: String) async -> [Attachment] {
+        var attachments = [Attachment]()
+        for state in self.containers.values {
+            guard let client = state.client else { continue }
+            var networks = state.snapshot.networks
+            let configuration = state.snapshot.configuration
+            if networks.isEmpty, configuration.networks.contains(where: { $0.network == id }) {
+                // Not started yet, so only its runtime knows them.
+                do {
+                    networks = try await Self.abandon(after: .seconds(5)) { try await client.state().networks }
+                } catch {
+                    log.warning("failed to get a container's networks", metadata: ["id": "\(configuration.id)", "error": "\(error)"])
+                }
+            }
+            attachments += networks.filter { $0.network == id }
+        }
+        return attachments
+    }
+
+    /// Throws a `CancellationError` if `operation` takes longer than `duration`, even if it ignores being cancelled:
+    /// a pending XPC request does.
+    private static func abandon<T: Sendable>(after duration: Duration, operation: @escaping @Sendable () async throws -> T) async throws -> T {
+        let (results, continuation) = AsyncThrowingStream<T, any Error>.makeStream()
+        let work = Task {
+            do {
+                continuation.yield(try await operation())
+                continuation.finish()
+            } catch {
+                continuation.finish(throwing: error)
+            }
+        }
+        let timer = Task {
+            try await Task.sleep(for: duration)
+            continuation.finish(throwing: CancellationError())
+        }
+        defer {
+            work.cancel()
+            timer.cancel()
+        }
+        for try await result in results {
+            return result
+        }
+        // The caller was cancelled.
+        throw CancellationError()
+    }
+
     /// Execute an operation with the current container list while maintaining atomicity
     /// This prevents race conditions where containers are created during the operation
     public func withContainerList<T: Sendable>(
@@ -400,6 +447,10 @@ public actor ContainersService {
                     "id": "\(id)",
                 ]
             )
+        }
+
+        if let state = self.containers[id], state.client == nil {
+            try await self.networksService?.restoreIfLost(state.snapshot.configuration.networks.map(\.network))
         }
 
         try await self.lock.withLock(logMetadata: ["acquirer": "\(#function)", "id": "\(id)"]) { context in

@@ -522,8 +522,12 @@ public actor RuntimeService {
         var cs: ContainerSnapshot?
 
         switch state {
-        case .created, .stopped, .booted, .shuttingDown:
+        case .created, .stopped, .shuttingDown:
             status = .stopped
+        case .booted:
+            // Its VM has the attachments already.
+            status = .stopped
+            networks = (try? getContainer())?.attachments ?? []
         case .stopping:
             status = .stopping
         case .running:

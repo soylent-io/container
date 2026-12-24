@@ -32,6 +32,10 @@ public actor NetworksService {
         var configuration: NetworkConfiguration
         var status: NetworkStatus
         var client: ContainerNetworkClient.NetworkClient
+        /// The InternetSharing that has the network, or nil if it isn't known.
+        var daemon: ProcessIdentity?
+        /// InternetSharing was restarted, and the network couldn't be started again.
+        var isLost = false
     }
 
     private let pluginLoader: PluginLoader
@@ -50,6 +54,7 @@ public actor NetworksService {
 
     private let stateLock = AsyncLock()
     private var serviceStates = [String: NetworkEntry]()
+    private var restores = [String: Task<Void, any Error>]()
 
     public init(
         pluginLoader: PluginLoader,
@@ -99,14 +104,12 @@ public actor NetworksService {
             // 5 seconds or considerably more from the registration of this first
             // network service to its execution.
             do {
+                let daemon = Self.internetSharing()
                 try await registerService(configuration: effectiveConfiguration)
                 let client = try Self.getClient(configuration: effectiveConfiguration)
                 let networkStatus = try await client.status()
-                serviceStates[effectiveConfiguration.id] = NetworkEntry(
-                    configuration: effectiveConfiguration,
-                    status: networkStatus,
-                    client: client
-                )
+                serviceStates[effectiveConfiguration.id] = Self.entry(
+                    configuration: effectiveConfiguration, status: networkStatus, client: client, startedAfter: daemon)
             } catch {
                 log.error(
                     "failed to start network",
@@ -182,7 +185,13 @@ public actor NetworksService {
                 // with the same label, and the helper would be started with the old job's arguments.
                 try? await self.deregisterService(configuration: configuration)
 
+                // First, so that vmnet doesn't give this network the subnet of a lost one.
+                for restore in await self.restoreLostNetworks().values {
+                    try? await restore.value
+                }
+
                 // Create and start the network.
+                let daemon = Self.internetSharing()
                 try await self.registerService(configuration: configuration)
                 let client = try Self.getClient(configuration: configuration)
 
@@ -206,6 +215,13 @@ public actor NetworksService {
                     throw await self.helperExitedError(configuration: configuration, underlying: error)
                 }
 
+                if Self.usesInternetSharing(configuration), let other = await self.vmnetNetwork(overlapping: networkStatus.ipv4Subnet) {
+                    throw ContainerizationError(
+                        .exists,
+                        message: "vmnet gave network \(configuration.id) the subnet \(networkStatus.ipv4Subnet) of network \(other): "
+                            + "InternetSharing was restarted, and \(other) isn't started again yet, try again")
+                }
+
                 let finalConfiguration = try NetworkConfiguration(
                     name: configuration.name,
                     mode: configuration.mode,
@@ -216,7 +232,7 @@ public actor NetworksService {
                     options: configuration.options
                 )
 
-                let entry = NetworkEntry(configuration: finalConfiguration, status: networkStatus, client: client)
+                let entry = Self.entry(configuration: finalConfiguration, status: networkStatus, client: client, startedAfter: daemon)
                 await self.setServiceState(key: finalConfiguration.id, value: entry)
 
                 // Persist the configuration data.
@@ -380,7 +396,8 @@ public actor NetworksService {
     ///
     /// - Parameter hostname: A canonical DNS hostname with a trailing dot (e.g. `"example.com."`).
     public func lookup(hostname: String) async throws -> Attachment? {
-        let sources = self.serviceStates.map { id, entry in
+        // The helper of a lost network may not answer.
+        let sources = self.serviceStates.filter { !$0.value.isLost && restores[$0.key] == nil }.map { id, entry in
             let client = entry.client
             return (name: id, lookup: { @Sendable in try await client.lookup(name: hostname) })
         }
@@ -397,18 +414,154 @@ public actor NetworksService {
         return match?.attachment
     }
 
+    /// Starts those of the networks `ids` again that InternetSharing lost. For a container about to join them, before
+    /// it takes a lock, since this can take a while.
+    func restoreIfLost(_ ids: [String]) async throws {
+        let restores = restoreLostNetworks()
+        for id in ids {
+            try await restores[id]?.value
+        }
+    }
+
+    /// The plugin of a network that a container is about to join.
     public func plugin(for id: String) throws -> String {
         guard let serviceState = serviceStates[id] else {
             throw ContainerizationError(.notFound, message: "no network for id \(id)")
         }
+        guard !serviceState.isLost, restores[id] == nil else {
+            throw ContainerizationError(.invalidState, message: "InternetSharing was restarted, and network \(id) isn't started again yet, try again")
+        }
         return serviceState.configuration.plugin
+    }
+
+    /// Starts the helpers of vmnet networks again if InternetSharing was restarted since, which happens when it
+    /// crashes. The new one doesn't know the networks, and a helper's process can't create another.
+    ///
+    /// The VMs that were attached stay cut off until they are restarted.
+    ///
+    /// - Returns: The networks being started again. Those that fail are tried again by the next call.
+    private func restoreLostNetworks() -> [String: Task<Void, any Error>] {
+        let daemon: ProcessIdentity?
+        do {
+            daemon = try Self.findInternetSharing()
+        } catch {
+            log.warning("failed to look for InternetSharing", metadata: ["error": "\(error)"])
+            return restores
+        }
+        for (id, entry) in serviceStates where restores[id] == nil && Self.usesInternetSharing(entry.configuration) {
+            if entry.daemon == nil, !entry.isLost {
+                // It couldn't be looked up. Assume that this is the one.
+                serviceStates[id]?.daemon = daemon
+                continue
+            }
+            guard entry.isLost || entry.daemon != daemon else {
+                continue
+            }
+            restores[id] = Task {
+                defer { restores[id] = nil }
+                try await restore(id)
+            }
+        }
+        return restores
+    }
+
+    private func restore(_ id: String) async throws {
+        guard !busyNetworks.contains(id) else {
+            throw ContainerizationError(.invalidState, message: "network \(id) has a pending operation")
+        }
+        guard let entry = serviceStates[id] else {
+            // Deleted meanwhile.
+            return
+        }
+        busyNetworks.insert(id)
+        defer { busyNetworks.remove(id) }
+
+        // Containers that still run keep their addresses, which others must not get.
+        let attached = await containersService.attachments(to: id)
+        log.warning(
+            "InternetSharing was restarted: starting the network again. Containers attached to it have no network until they are restarted",
+            metadata: ["id": "\(id)", "attached": "\(attached.map(\.hostname))"])
+        // The same subnets, also if vmnet chose them.
+        let configuration = try NetworkConfiguration(
+            name: entry.configuration.name,
+            mode: entry.configuration.mode,
+            ipv4Subnet: entry.status.ipv4Subnet,
+            ipv6Subnet: entry.status.ipv6Subnet,
+            plugin: entry.configuration.plugin,
+            options: entry.configuration.options
+        )
+        try? await deregisterService(configuration: configuration)
+        do {
+            let daemon = Self.internetSharing()
+            try await registerService(
+                configuration: configuration,
+                attached: attached.map {
+                    ReservedAttachment(hostname: $0.hostname, ipv4Address: $0.ipv4Address.address, ipv6Address: $0.ipv6Address?.address)
+                })
+            let client = try Self.getClient(configuration: configuration)
+            let status = try await HelperReadiness.awaitReady(
+                timeout: Self.helperReadyTimeout,
+                request: { try await client.status() },
+                expire: { try? await self.deregisterService(configuration: configuration) }
+            )
+            serviceStates[id] = Self.entry(configuration: entry.configuration, status: status, client: client, startedAfter: daemon)
+        } catch {
+            try? await deregisterService(configuration: configuration)
+            serviceStates[id]?.isLost = true
+            throw ContainerizationError(
+                .internalError,
+                message: "network \(id) was lost when InternetSharing was restarted, and could not be started again, check `container system logs`",
+                cause: error)
+        }
+    }
+
+    /// The entry of a network that was started after `earlier`, the InternetSharing at that time, was looked up.
+    private static func entry(
+        configuration: NetworkConfiguration, status: NetworkStatus, client: ContainerNetworkClient.NetworkClient, startedAfter earlier: ProcessIdentity?
+    ) -> NetworkEntry {
+        var entry = NetworkEntry(configuration: configuration, status: status, client: client)
+        guard usesInternetSharing(configuration) else {
+            return entry
+        }
+        do {
+            entry.daemon = try findInternetSharing()
+            // If it was restarted meanwhile, either may have the network.
+            // Not if it was never found: a network that works must not be started again each time.
+            entry.isLost = earlier != nil && earlier != entry.daemon
+        } catch {
+            // Unknown: see `restoreLostNetworks`.
+        }
+        return entry
+    }
+
+    private func vmnetNetwork(overlapping subnet: CIDRv4) -> String? {
+        serviceStates.first { _, entry in
+            Self.usesInternetSharing(entry.configuration)
+                && (entry.status.ipv4Subnet.contains(subnet.lower) || subnet.contains(entry.status.ipv4Subnet.lower))
+        }?.key
+    }
+
+    /// Whether InternetSharing has the network for as long as its helper runs.
+    private static func usesInternetSharing(_ configuration: NetworkConfiguration) -> Bool {
+        guard #available(macOS 26, *) else {
+            return false
+        }
+        return configuration.plugin == "container-network-vmnet" && configuration.options["variant"] != "allocationOnly"
+    }
+
+    private static func findInternetSharing() throws -> ProcessIdentity? {
+        try ProcessIdentity.find(named: "InternetSharing", uid: 0)
+    }
+
+    private static func internetSharing() -> ProcessIdentity? {
+        try? findInternetSharing()
     }
 
     private static func getClient(configuration: NetworkConfiguration) throws -> ContainerNetworkClient.NetworkClient {
         NetworkClient(id: configuration.id, plugin: configuration.plugin)
     }
 
-    private func registerService(configuration: NetworkConfiguration) async throws {
+    private func registerService(configuration: NetworkConfiguration, attached: [ReservedAttachment] = []) async throws {
         guard configuration.mode == .nat || configuration.mode == .hostOnly else {
             throw ContainerizationError(.invalidArgument, message: "unsupported network mode \(configuration.mode.rawValue)")
         }
@@ -438,7 +591,7 @@ public actor NetworksService {
 
         if let ipv4Subnet = configuration.ipv4Subnet {
             var existingCidrs: [CIDRv4] = []
-            for serviceState in serviceStates.values {
+            for (id, serviceState) in serviceStates where id != configuration.id {
                 existingCidrs.append(serviceState.status.ipv4Subnet)
             }
             let overlap = existingCidrs.first {
@@ -456,7 +609,7 @@ public actor NetworksService {
 
         if let ipv6Subnet = configuration.ipv6Subnet {
             var existingCidrs: [CIDRv6] = []
-            for serviceState in serviceStates.values {
+            for (id, serviceState) in serviceStates where id != configuration.id {
                 if let otherIPv6Subnet = serviceState.status.ipv6Subnet {
                     existingCidrs.append(otherIPv6Subnet)
                 }
@@ -476,6 +629,9 @@ public actor NetworksService {
 
         if let variant = configuration.options["variant"] {
             args += ["--variant", variant]
+        }
+        for attachment in attached {
+            args += ["--attached", attachment.description]
         }
 
         let entityPath = try store.entityPath(configuration.id)
