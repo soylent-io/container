@@ -56,7 +56,7 @@ memory headroom for macOS and your other applications is a good practice.
 With `--memory-reclaim report`, a container's VM tells macOS which memory it doesn't use, and macOS takes it when it needs some. Unlike `--memory-reclaim idle`, this also works while the container is busy, and no memory has to be given back: the guest just uses it again.
 
 1. Install [virtualization-madv-free](https://github.com/soylent-io/virtualization-madv-free).
-2. Run `sudo /usr/local/bin/enable-free-page-reporting.sh`, now and after every update of `container`. It signs `container-runtime-linux` with a private Apple entitlement.
+2. Stop the services with `container system stop`, run `sudo /usr/local/bin/enable-free-page-reporting.sh`, and start them again with `container system start`. Repeat this after every update of `container`. The script signs `container-runtime-linux` with a private Apple entitlement, and `container-network-vmnet` to match it: without that, containers would have no network.
 3. Start containers with `--memory-reclaim report`, or make it the default in [`config.toml`](./container-system-config.md):
 
    ```toml
