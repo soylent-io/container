@@ -1416,13 +1416,13 @@ public actor ContainersService {
     /// the bundle configuration when there is one, so until it is written the bundle keeps its old ID and
     /// `loadAtBoot` finishes the rename.
     static func relocateBundle(at path: URL, from previousPath: URL, configuration: ContainerConfiguration) throws {
-        do {
+        // A bundle without a runtime configuration has nothing to update there. Any other failure to read it undoes the rename.
+        let runtimeConfigurationPath = path.appendingPathComponent(RuntimeConfiguration.runtimeConfigurationFilename).path
+        if FileManager.default.fileExists(atPath: runtimeConfigurationPath) {
             var runtimeConfig = try RuntimeConfiguration.readRuntimeConfiguration(from: path)
             runtimeConfig.path = path
             runtimeConfig.containerConfiguration = configuration
             try runtimeConfig.writeRuntimeConfiguration()
-        } catch let error as ContainerizationError where error.code == .notFound {
-            // A bundle without a runtime configuration has nothing to update there.
         }
         try ContainerResource.Bundle(path: path).relocate(from: previousPath, configuration: configuration)
     }
