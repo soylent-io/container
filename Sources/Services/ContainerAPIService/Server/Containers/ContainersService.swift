@@ -37,6 +37,15 @@ public actor ContainersService {
         var client: RuntimeClient? = nil
         /// Identifies the run since the last bootstrap.
         var run: UUID? = nil
+        /// Being deleted: it still holds its ID, names, networks and volumes, but can't be used any more.
+        var isBeingRemoved = false
+
+        mutating func markStopped() {
+            snapshot.status = .stopped
+            snapshot.networks = []
+            client = nil
+            run = nil
+        }
 
         func getClient() throws -> RuntimeClient {
             guard let client else {
@@ -54,18 +63,28 @@ public actor ContainersService {
     private static let launchdDomainString = try! ServiceManager.getDomainString()
 
     private let log: Logger
-    private let debugHelpers: Bool
     private let containerRoot: URL
-    private let pluginLoader: PluginLoader
     private let runtimePlugins: [Plugin]
     private let exitMonitor: ExitMonitor
     private let containerSystemConfig: ContainerSystemConfig
 
+    private let runtimeHelpers: RuntimeHelpers
+
+    // Two levels of locks, taken in this order:
+    //
+    // 1. `containerLocks`, by container ID. The state and bundle of a container only change under its lock,
+    //    which is held while its VM boots or is torn down.
+    // 2. `lock`, for what must be consistent across containers: which IDs, hostnames, aliases, networks and
+    //    volumes they hold. It is needed to add to these, or to rely on nothing being added. Never request
+    //    a container's lock, or wait for a runtime helper, while holding it.
+    private var containerLocks = ContainerLocks()
+    /// The requests for a container's lock, granted or not, that may free what the container holds, with its ID.
+    private var teardowns: [ContainerLocks.Ticket: String] = [:]
     private let lock: AsyncLock
     private var containers: [String: ContainerState]
 
     // FIXME: Find a better mechanism for services running on the APIServer to work with each other
-    private weak var networksService: NetworksService?
+    private var networkPlugin: @Sendable (String) async throws -> String? = { _ in nil }
 
     public init(
         appRoot: URL,
@@ -74,21 +93,104 @@ public actor ContainersService {
         log: Logger,
         debugHelpers: Bool = false
     ) async throws {
+        try await self.init(
+            appRoot: appRoot,
+            pluginLoader: pluginLoader,
+            containerSystemConfig: containerSystemConfig,
+            log: log,
+            runtimeHelpers: .launchd(loader: pluginLoader, debug: debugHelpers)
+        )
+    }
+
+    init(
+        appRoot: URL,
+        pluginLoader: PluginLoader,
+        containerSystemConfig: ContainerSystemConfig,
+        log: Logger,
+        runtimeHelpers: RuntimeHelpers
+    ) async throws {
         let containerRoot = appRoot.appendingPathComponent("containers")
         try PathUtils.createDirectoryExcludingFromBackup(containerRoot)
         self.exitMonitor = ExitMonitor(log: log)
         self.lock = AsyncLock(log: log)
         self.containerRoot = containerRoot
-        self.pluginLoader = pluginLoader
         self.containerSystemConfig = containerSystemConfig
         self.log = log
-        self.debugHelpers = debugHelpers
+        self.runtimeHelpers = runtimeHelpers
         self.runtimePlugins = pluginLoader.findPlugins().filter { $0.hasType(.runtime) }
         self.containers = try await Self.loadAtBoot(root: containerRoot, loader: pluginLoader, log: log)
     }
 
     public func setNetworksService(_ service: NetworksService) async {
-        self.networksService = service
+        self.setNetworkPluginLookup { [weak service] in try await service?.plugin(for: $0) }
+    }
+
+    /// Sets how to find the plugin of a network by its ID.
+    func setNetworkPluginLookup(_ lookup: @escaping @Sendable (String) async throws -> String?) {
+        self.networkPlugin = lookup
+    }
+
+    /// Runs `body` holding the lock of container `id`. `isTeardown` marks an operation that may free what the
+    /// container holds: see `waitForTeardowns`.
+    private func withContainerLock<T: Sendable>(
+        _ id: String,
+        isTeardown: Bool = false,
+        logMetadata: Logger.Metadata,
+        _ body: @Sendable @escaping (ContainerLocks.Ticket) async throws -> T
+    ) async rethrows -> T {
+        log.debug("acquiring container lock", metadata: logMetadata)
+        let ticket = self.containerLocks.request(id)
+        if isTeardown {
+            self.teardowns[ticket] = id
+        }
+        await self.wait(for: ticket)
+        log.debug("holding container lock", metadata: logMetadata)
+        defer {
+            log.debug("releasing container lock", metadata: logMetadata)
+            self.teardowns[ticket] = nil
+            self.containerLocks.release(ticket)
+        }
+        return try await body(ticket)
+    }
+
+    private func wait(for ticket: ContainerLocks.Ticket) async {
+        await withCheckedContinuation { self.containerLocks.wait(for: ticket, $0) }
+    }
+
+    /// Runs `body` holding the lock of container `id` and `lock`, to add to what containers hold.
+    ///
+    /// A container being torn down keeps its ID, names, networks and volumes until it's gone. If one of
+    /// them is taken, `body` runs again after the teardowns that were requested before this call.
+    private func withReservation(
+        _ id: String,
+        logMetadata: Logger.Metadata,
+        _ body: @Sendable @escaping (ContainerLocks.Ticket) async throws -> Void
+    ) async throws {
+        func attempt() async throws {
+            try await self.withContainerLock(id, logMetadata: logMetadata) { context in
+                try await self.lock.withLock(logMetadata: logMetadata) { _ in try await body(context) }
+            }
+        }
+        let teardowns = Set(self.teardowns.keys)
+        do {
+            try await attempt()
+        } catch let error as ContainerizationError where error.code == .exists && !teardowns.isEmpty {
+            await self.waitForTeardowns(teardowns)
+            try await attempt()
+        }
+    }
+
+    /// Waits until container `id` is removed. Not queued for its lock: a container created meanwhile may have its ID
+    /// by then.
+    private func waitForRemoval(of id: String) async {
+        await self.waitForTeardowns(Set(self.teardowns.filter { $0.value == id }.keys))
+    }
+
+    /// Waits for `teardowns`, so that what they free counts as free.
+    private func waitForTeardowns(_ teardowns: Set<ContainerLocks.Ticket>) async {
+        let ticket = self.containerLocks.request(nil, after: teardowns)
+        await self.wait(for: ticket)
+        self.containerLocks.release(ticket)
     }
 
     static func loadAtBoot(root: URL, loader: PluginLoader, log: Logger) async throws -> [String: ContainerState] {
@@ -194,6 +296,7 @@ public actor ContainersService {
         }
 
         return self.containers.values.compactMap { state -> ContainerSnapshot? in
+            // Also those being removed, as stopped: `stop` and `delete` wait for the removal.
             let snapshot = state.snapshot
 
             if !filters.ids.isEmpty {
@@ -226,7 +329,8 @@ public actor ContainersService {
         logMetadata: Logger.Metadata? = nil,
         _ operation: @Sendable @escaping ([ContainerSnapshot]) async throws -> T
     ) async throws -> T {
-        try await lock.withLock(logMetadata: logMetadata) { context in
+        await self.waitForTeardowns(Set(self.teardowns.keys))
+        return try await lock.withLock(logMetadata: logMetadata) { context in
             let snapshots = await self.containers.values.map { $0.snapshot }
             return try await operation(snapshots)
         }
@@ -255,7 +359,8 @@ public actor ContainersService {
             var reclaimableSize: UInt64 = 0
             var activeCount = 0
 
-            for (id, state) in await self.containers {
+            let containers = await self.containers.filter { !$0.value.isBeingRemoved }
+            for (id, state) in containers {
                 guard let bundlePath = try? self.containerBundlePath(id: id) else {
                     continue
                 }
@@ -270,7 +375,7 @@ public actor ContainersService {
                 }
             }
 
-            return (await self.containers.count, activeCount, totalSize, reclaimableSize)
+            return (containers.count, activeCount, totalSize, reclaimableSize)
         }
     }
 
@@ -279,7 +384,7 @@ public actor ContainersService {
     public func getActiveImageReferences() async -> Set<String> {
         await lock.withLock(logMetadata: ["acquirer": "\(#function)"]) { _ in
             var imageRefs = Set<String>()
-            for (_, state) in await self.containers {
+            for (_, state) in await self.containers where !state.isBeingRemoved {
                 imageRefs.insert(state.snapshot.configuration.image.reference)
             }
             return imageRefs
@@ -308,7 +413,7 @@ public actor ContainersService {
         // Refuse an ID that can't be a single directory name before taking the lock or touching the disk.
         let path = try self.containerBundlePath(id: configuration.id)
 
-        try await self.lock.withLock(logMetadata: ["acquirer": "\(#function)", "id": "\(configuration.id)"]) { context in
+        try await self.withReservation(configuration.id, logMetadata: ["acquirer": "\(#function)", "id": "\(configuration.id)"]) { context in
             guard await self.containers[configuration.id] == nil else {
                 throw ContainerizationError(
                     .exists,
@@ -404,7 +509,7 @@ public actor ContainersService {
             )
         }
 
-        try await self.lock.withLock(logMetadata: ["acquirer": "\(#function)", "id": "\(id)"]) { context in
+        try await self.withContainerLock(id, logMetadata: ["acquirer": "\(#function)", "id": "\(id)"]) { context in
             var state = try await self.getContainerState(id: id, context: context)
 
             // We've already bootstrapped this container. Ideally we should be able to
@@ -420,26 +525,18 @@ public actor ContainersService {
 
             var networkBootstrapInfos = [NetworkBootstrapInfo]()
             for n in config.networks {
-                guard let plugin = try await self.networksService?.plugin(for: n.network) else {
+                guard let plugin = try await self.networkPlugin(n.network) else {
                     throw ContainerizationError(.internalError, message: "failed to get plugin for network \(n.network)")
                 }
                 networkBootstrapInfos.append(NetworkBootstrapInfo(plugin: plugin))
             }
 
             do {
-                try Self.registerService(
-                    plugin: self.runtimePlugins.first { $0.name == config.runtimeHandler }!,
-                    loader: self.pluginLoader,
-                    configuration: config,
-                    path: path,
-                    debug: self.debugHelpers
-                )
+                try await self.runtimeHelpers.register(
+                    self.runtimePlugins.first { $0.name == config.runtimeHandler }!, config, path)
 
                 let runtime = state.snapshot.configuration.runtimeHandler
-                let runtimeClient = try await RuntimeClient.create(
-                    id: id,
-                    runtime: runtime
-                )
+                let runtimeClient = try await self.runtimeHelpers.connect(id, runtime)
                 try await runtimeClient.bootstrap(stdio: stdio, networkBootstrapInfos: networkBootstrapInfos, dynamicEnv: dynamicEnv)
 
                 let run = UUID()
@@ -458,7 +555,7 @@ public actor ContainersService {
                 )
 
                 await self.exitMonitor.stopTracking(id: id)
-                try? ServiceManager.deregister(fullServiceLabel: label)
+                try? await self.runtimeHelpers.deregister(label)
                 throw error
             }
         }
@@ -522,7 +619,7 @@ public actor ContainersService {
             )
         }
 
-        try await self.lock.withLock(logMetadata: ["acquirer": "\(#function)", "id": "\(id)", "processId": "\(processID)"]) { context in
+        try await self.withContainerLock(id, logMetadata: ["acquirer": "\(#function)", "id": "\(id)", "processId": "\(processID)"]) { context in
             var state = try await self.getContainerState(id: id, context: context)
 
             let isInit = Self.isInitProcess(id: id, processID: processID)
@@ -560,6 +657,7 @@ public actor ContainersService {
                 state.snapshot.startedDate = Date()
                 await self.setContainerState(id, state, context: context)
             } catch {
+                await self.markTeardown(of: id, context: context)
                 try? await client.stop(options: ContainerStopOptions.default)
                 // Not left bootstrapped: a stop wouldn't change that, and a new start would skip the bootstrap.
                 try? await self.handleContainerExit(id: id, run: state.run, code: nil, context: context)
@@ -622,7 +720,11 @@ public actor ContainersService {
             )
         }
 
-        let state = try self._getContainerState(id: id)
+        let state = try self._getContainerState(id: id, includingRemoved: true)
+        if state.isBeingRemoved {
+            await self.waitForRemoval(of: id)
+            return
+        }
 
         // Stop should be idempotent.
         let client: RuntimeClient
@@ -876,7 +978,11 @@ public actor ContainersService {
             )
         }
 
-        let state = try self._getContainerState(id: id)
+        let state = try self._getContainerState(id: id, includingRemoved: true)
+        if state.isBeingRemoved {
+            await self.waitForRemoval(of: id)
+            return
+        }
         switch state.snapshot.status {
         case .running:
             if !force {
@@ -891,7 +997,7 @@ public actor ContainersService {
             )
             let client = try state.getClient()
             try await client.stop(options: opts)
-            try await self.lock.withLock(logMetadata: ["acquirer": "\(#function)", "id": "\(id)"]) { context in
+            try await self.withContainerLock(id, isTeardown: true, logMetadata: ["acquirer": "\(#function)", "id": "\(id)"]) { context in
                 self.log.info(
                     "ContainersService: attempt cleanup",
                     metadata: [
@@ -914,7 +1020,14 @@ public actor ContainersService {
                 message: "container \(id) is \(state.snapshot.status) and can not be deleted"
             )
         default:
-            try await self.lock.withLock(logMetadata: ["acquirer": "\(#function)", "id": "\(id)"]) { context in
+            try await self.withContainerLock(id, isTeardown: true, logMetadata: ["acquirer": "\(#function)", "id": "\(id)"]) { context in
+                // It may have been started since: running, or bootstrapped and about to be.
+                if !force, let current = try? await self.getContainerState(id: id, context: context),
+                    current.snapshot.status != .stopped || (current.run != nil && current.run != state.run)
+                {
+                    let status = current.snapshot.status == .stopped ? "starting" : "\(current.snapshot.status)"
+                    throw ContainerizationError(.invalidState, message: "container \(id) is \(status) and can not be deleted")
+                }
                 try await self.cleanUp(id: id, context: context)
             }
         }
@@ -978,12 +1091,12 @@ public actor ContainersService {
     }
 
     private func handleContainerExit(id: String, run: UUID?, code: ExitStatus? = nil) async throws {
-        try await self.lock.withLock(logMetadata: ["acquirer": "\(#function)", "id": "\(id)"]) { [self] context in
+        try await self.withContainerLock(id, isTeardown: true, logMetadata: ["acquirer": "\(#function)", "id": "\(id)"]) { [self] context in
             try await handleContainerExit(id: id, run: run, code: code, context: context)
         }
     }
 
-    private func handleContainerExit(id: String, run: UUID?, code: ExitStatus?, context: AsyncLock.Context) async throws {
+    private func handleContainerExit(id: String, run: UUID?, code: ExitStatus?, context: ContainerLocks.Ticket) async throws {
         if let code {
             self.log.info(
                 "handling container exit",
@@ -1034,11 +1147,18 @@ public actor ContainersService {
             }
         }
 
+        let options = Result { try getContainerCreationOptions(id: id) }
+        state.markStopped()
+        state.isBeingRemoved = (try? options.get().autoRemove) ?? false
+        if state.isBeingRemoved {
+            await self.setContainerState(id, state, context: context)
+        }
+
         // Deregister the service, launchd will terminate the process.
         // This may also fail if the service was already deregistered or
         // the process was killed externally.
         do {
-            try ServiceManager.deregister(fullServiceLabel: label)
+            try await self.runtimeHelpers.deregister(label)
             self.log.info("deregistered runtime service", metadata: ["id": "\(id)"])
         } catch {
             self.log.error(
@@ -1049,14 +1169,9 @@ public actor ContainersService {
                 ])
         }
 
-        state.snapshot.status = .stopped
-        state.snapshot.networks = []
-        state.client = nil
-        state.run = nil
         await self.setContainerState(id, state, context: context)
 
-        let options = try getContainerCreationOptions(id: id)
-        if options.autoRemove {
+        if try options.get().autoRemove {
             try await self.cleanUp(id: id, context: context)
         }
     }
@@ -1084,15 +1199,19 @@ public actor ContainersService {
         }
 
         // Did the exit container handler win?
-        if self.containers[id] == nil {
+        guard var state = self.containers[id] else {
             return
         }
+        let path = try self.containerBundlePath(id: id)
+        state.markStopped()
+        state.isBeingRemoved = true
+        self.containers[id] = state
+        defer { self.containers[id] = nil }
 
         // To be pedantic. This is only needed if something in the "launch
         // the init process" lifecycle fails before actually fork+exec'ing
         // the OCI runtime.
         await self.exitMonitor.stopTracking(id: id)
-        let path = try self.containerBundlePath(id: id)
 
         // Try to get config for service deregistration
         // Don't fail if bundle is incomplete
@@ -1118,7 +1237,7 @@ public actor ContainersService {
                 runtimeName: config.runtimeHandler,
                 instanceId: id
             )
-            try? ServiceManager.deregister(fullServiceLabel: label)
+            try? await self.runtimeHelpers.deregister(label)
 
             if let plugin {
                 await RuntimeCleanupHook.run(plugin: plugin, root: path, id: id, log: self.log)
@@ -1138,11 +1257,9 @@ public actor ContainersService {
                     "error": "\(error)",
                 ])
         }
-
-        self.containers.removeValue(forKey: id)
     }
 
-    private func cleanUp(id: String, context: AsyncLock.Context) async throws {
+    private func cleanUp(id: String, context: ContainerLocks.Ticket) async throws {
         try await self._cleanUp(id: id)
     }
 
@@ -1161,38 +1278,22 @@ public actor ContainersService {
         return fs
     }
 
-    private static func registerService(
-        plugin: Plugin,
-        loader: PluginLoader,
-        configuration: ContainerConfiguration,
-        path: URL,
-        debug: Bool
-    ) throws {
-        let args = [
-            "start",
-            "--root", path.path,
-            "--uuid", configuration.id,
-            debug ? "--debug" : nil,
-        ].compactMap { $0 }
-        try loader.registerWithLaunchd(
-            plugin: plugin,
-            pluginStateRoot: path,
-            args: args,
-            instanceId: configuration.id
-        )
-    }
-
-    private func setContainerState(_ id: String, _ state: ContainerState, context: AsyncLock.Context) async {
+    private func setContainerState(_ id: String, _ state: ContainerState, context: ContainerLocks.Ticket) async {
         self.containers[id] = state
     }
 
-    private func getContainerState(id: String, context: AsyncLock.Context) throws -> ContainerState {
+    private func getContainerState(id: String, context: ContainerLocks.Ticket) throws -> ContainerState {
         try self._getContainerState(id: id)
     }
 
-    private func _getContainerState(id: String) throws -> ContainerState {
-        let state = self.containers[id]
-        guard let state else {
+    /// Counts an operation as a teardown, once it turns out to be one.
+    private func markTeardown(of id: String, context: ContainerLocks.Ticket) {
+        self.teardowns[context] = id
+    }
+
+    /// `includingRemoved` also finds a container being removed, which is stopped.
+    private func _getContainerState(id: String, includingRemoved: Bool = false) throws -> ContainerState {
+        guard let state = self.containers[id], includingRemoved || !state.isBeingRemoved else {
             throw ContainerizationError(
                 .notFound,
                 message: "container with ID \(id) not found"
