@@ -137,6 +137,10 @@ public actor NetworksService {
                         "id": "\(effectiveConfiguration.id)",
                         "error": "\(error)",
                     ])
+                // The API server doesn't start without it.
+                if configuration.id == NetworkClient.defaultNetworkName {
+                    throw error
+                }
             }
         }
     }

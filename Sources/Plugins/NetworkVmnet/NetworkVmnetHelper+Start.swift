@@ -19,6 +19,7 @@ import ContainerLog
 import ContainerNetworkClient
 import ContainerNetworkServer
 import ContainerNetworkVmnetServer
+import ContainerOS
 import ContainerPlugin
 import ContainerResource
 import ContainerXPC
@@ -107,6 +108,9 @@ extension NetworkVmnetHelper {
                     log: log
                 )
                 let serviceIdentifier = self.serviceIdentifier
+                let variant = self.variant
+                // Now, as this program's file may be replaced later.
+                let signer = try? CodeSigner(pid: getpid())
 
                 let signal = try await NetworkLifecycle.run(network) {
                     let service = try await DefaultNetworkService(network: network, attached: attached, log: log)
@@ -115,7 +119,12 @@ extension NetworkVmnetHelper {
                         identifier: serviceIdentifier,
                         routes: [
                             NetworkRoutes.status.rawValue: XPCServer.route(harness.status),
-                            NetworkRoutes.allocate.rawValue: harness.allocate,
+                            NetworkRoutes.allocate.rawValue: { message, session in
+                                if #available(macOS 26, *), variant == .reserved, let signer {
+                                    try ReservedVmnetNetwork.checkSigner(of: message, own: signer, log: log)
+                                }
+                                return try await harness.allocate(message, session)
+                            },
                             NetworkRoutes.lookup.rawValue: XPCServer.route(harness.lookup),
                         ],
                         log: log
@@ -133,6 +142,20 @@ extension NetworkVmnetHelper {
                         "name": "\(commandName)",
                         "error": "\(error)",
                     ])
+                if let error = error as? ContainerizationError, error.code == .timeout {
+                    // InternetSharing hangs: tell whoever waits for this helper before launchd starts it again.
+                    let refuse = XPCServer.route { _ in throw error }
+                    let failed = XPCServer(
+                        identifier: serviceIdentifier,
+                        routes: [
+                            NetworkRoutes.status.rawValue: refuse,
+                            NetworkRoutes.allocate.rawValue: refuse,
+                            NetworkRoutes.lookup.rawValue: refuse,
+                        ],
+                        log: log
+                    )
+                    try? await Timeout.run(for: .seconds(3)) { try await failed.listen() }
+                }
                 NetworkVmnetHelper.exit(withError: error)
             }
         }
