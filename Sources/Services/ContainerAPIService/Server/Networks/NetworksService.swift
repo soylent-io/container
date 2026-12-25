@@ -107,17 +107,27 @@ public actor NetworksService {
             // 5 seconds or considerably more from the registration of this first
             // network service to its execution.
             do {
-                // A helper left from an earlier API server may have a network that InternetSharing lost since.
-                try? await deregisterService(configuration: effectiveConfiguration)
                 let daemon = Self.internetSharing()
                 try await registerService(configuration: effectiveConfiguration)
                 let client = try Self.getClient(configuration: effectiveConfiguration)
                 let started = effectiveConfiguration
-                let networkStatus = try await HelperReadiness.awaitReady(
-                    timeout: started.id == NetworkClient.defaultNetworkName ? Self.defaultNetworkReadyTimeout : Self.helperReadyTimeout,
-                    request: { try await client.status() },
-                    expire: { try? await self.deregisterService(configuration: started) }
-                )
+                func ready() async throws -> NetworkStatus {
+                    try await HelperReadiness.awaitReady(
+                        timeout: started.id == NetworkClient.defaultNetworkName ? Self.defaultNetworkReadyTimeout : Self.helperReadyTimeout,
+                        request: { try await client.status() },
+                        expire: { try? await self.deregisterService(configuration: started) }
+                    )
+                }
+                let networkStatus: NetworkStatus
+                do {
+                    networkStatus = try await ready()
+                } catch {
+                    // A helper left from an earlier API server may have been exiting, and kept this one from starting.
+                    log.warning("starting network again", metadata: ["id": "\(started.id)", "error": "\(error)"])
+                    try? await deregisterService(configuration: started)
+                    try await registerService(configuration: started)
+                    networkStatus = try await ready()
+                }
                 serviceStates[effectiveConfiguration.id] = Self.entry(
                     configuration: effectiveConfiguration, status: networkStatus, client: client, startedAfter: daemon)
             } catch {
@@ -397,7 +407,8 @@ public actor NetworksService {
     ///
     /// - Parameter hostname: A canonical DNS hostname with a trailing dot (e.g. `"example.com."`).
     public func lookup(hostname: String) async throws -> Attachment? {
-        let sources = self.serviceStates.map { id, entry in
+        // The helper of a lost network may not answer.
+        let sources = self.serviceStates.filter { !$0.value.isLost && restores[$0.key] == nil }.map { id, entry in
             let client = entry.client
             return (name: id, lookup: { @Sendable in try await client.lookup(name: hostname) })
         }
@@ -419,6 +430,9 @@ public actor NetworksService {
         try await restoreLostNetworks()[id]?.value
         guard let serviceState = serviceStates[id] else {
             throw ContainerizationError(.notFound, message: "no network for id \(id)")
+        }
+        guard !serviceState.isLost else {
+            throw ContainerizationError(.invalidState, message: "InternetSharing was restarted, and network \(id) isn't started again yet, try again")
         }
         return serviceState.configuration.plugin
     }
@@ -515,7 +529,7 @@ public actor NetworksService {
         }
         do {
             entry.daemon = try findInternetSharing()
-            // If it was restarted meanwhile, or is about to be, either may have the network.
+            // If it was restarted meanwhile, either may have the network.
             // Not if it was never found: a network that works must not be started again each time.
             entry.isLost = earlier != nil && earlier != entry.daemon
         } catch {
