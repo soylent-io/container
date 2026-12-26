@@ -50,6 +50,8 @@ public actor NetworksService {
 
     private let stateLock = AsyncLock()
     private var serviceStates = [String: NetworkEntry]()
+    /// Why networks failed to start when the service did.
+    private var startFailures = [String: any Error]()
 
     public init(
         pluginLoader: PluginLoader,
@@ -114,6 +116,7 @@ public actor NetworksService {
                         "id": "\(effectiveConfiguration.id)",
                         "error": "\(error)",
                     ])
+                startFailures[effectiveConfiguration.id] = error
             }
         }
     }
@@ -169,7 +172,8 @@ public actor NetworksService {
             // version couldn't read. It exists either way, and its record must not be touched.
             if try self.store.hasMetadata(configuration.id) {
                 let path = try self.store.entityPath(configuration.id)
-                let reason = try await self.store.retrieve(configuration.id) == nil ? "its record could not be read" : "it is not running"
+                let failure = await self.startFailures[configuration.id].map { ": \($0)" } ?? ""
+                let reason = try await self.store.retrieve(configuration.id) == nil ? "its record could not be read" : "it is not running\(failure)"
                 throw ContainerizationError(
                     .exists,
                     message: "network \(configuration.id) exists on disk at \(path) but \(reason)"
