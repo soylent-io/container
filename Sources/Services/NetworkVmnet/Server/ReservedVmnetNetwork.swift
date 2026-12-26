@@ -56,8 +56,12 @@ public final class ReservedVmnetNetwork: ContainerNetworkServer.Network {
     private let log: Logger
 
     // A stuck InternetSharing never completes a start or stop. launchd allows 20 s to exit.
+    private static let createTimeout: Duration = .seconds(15)
     private static let startTimeout: Duration = .seconds(5)
     private static let stopTimeout: Duration = .seconds(3)
+    private static let internetSharingHangs =
+        "InternetSharing doesn't respond. Run `sudo killall -9 InternetSharing` or restart the Mac, "
+        + "then run `container system stop` and `container system start`"
 
     /// Configure a bridge network that allows external system access using
     /// network address translation.
@@ -99,7 +103,7 @@ public final class ReservedVmnetNetwork: ContainerNetworkServer.Network {
         }
 
         do {
-            let networkInfo = try startNetwork(configuration: configuration, log: log)
+            let networkInfo = try await startNetwork(configuration: configuration, log: log)
             let anchor = try await Self.startAnchorInterface(network: networkInfo.network, id: configuration.id, log: log)
             let status = NetworkStatus(
                 ipv4Subnet: networkInfo.ipv4Subnet,
@@ -171,7 +175,7 @@ public final class ReservedVmnetNetwork: ContainerNetworkServer.Network {
             {
                 await stopAnchorInterface(anchor, id: id, log: log)
             }
-            throw ContainerizationError(.timeout, message: "anchor interface for network \(id) did not start within \(startTimeout)")
+            throw ContainerizationError(.timeout, message: "\(internetSharingHangs) (anchor interface for network \(id) did not start within \(startTimeout))")
         case .some(let status):
             throw ContainerizationError(.unsupported, message: "failed to start anchor interface for network \(id): \(status)")
         }
@@ -209,7 +213,28 @@ public final class ReservedVmnetNetwork: ContainerNetworkServer.Network {
         return XPCMessage(object: refObject)
     }
 
-    private func startNetwork(configuration: NetworkConfiguration, log: Logger) throws -> NetworkInfo {
+    /// Runs `create`, which blocks for as long as InternetSharing doesn't answer, for at most `timeout`.
+    static func createNetwork(
+        timeout: Duration, _ create: @escaping @Sendable (inout vmnet_return_t) -> vmnet_network_ref?
+    ) async throws -> vmnet_network_ref {
+        // Written before `created` completes, and read only after.
+        nonisolated(unsafe) var network: vmnet_network_ref?
+        let created = VmnetCompletion()
+        DispatchQueue.global().async {
+            var status: vmnet_return_t = .VMNET_SUCCESS
+            network = create(&status)
+            created.complete(status)
+        }
+        guard let status = await created.wait(timeout: timeout) else {
+            throw ContainerizationError(.timeout, message: internetSharingHangs)
+        }
+        guard let network, status == .VMNET_SUCCESS else {
+            throw ContainerizationError(.unsupported, message: "failed to create vmnet network with status \(status)")
+        }
+        return network
+    }
+
+    private func startNetwork(configuration: NetworkConfiguration, log: Logger) async throws -> NetworkInfo {
         log.info(
             "starting vmnet network",
             metadata: [
@@ -266,9 +291,9 @@ public final class ReservedVmnetNetwork: ContainerNetworkServer.Network {
         }
 
         // reserve the network
-        guard let network = vmnet_network_create(vmnetConfiguration, &status), status == .VMNET_SUCCESS else {
-            throw ContainerizationError(.unsupported, message: "failed to create vmnet network with status \(status)")
-        }
+        // Not used concurrently.
+        nonisolated(unsafe) let requested = vmnetConfiguration
+        let network = try await Self.createNetwork(timeout: Self.createTimeout) { vmnet_network_create(requested, &$0) }
 
         // retrieve the subnet since the caller may not have provided one
         var subnetAddr = in_addr()

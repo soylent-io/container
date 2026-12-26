@@ -124,6 +124,20 @@ extension NetworkVmnetHelper {
                         "name": "\(commandName)",
                         "error": "\(error)",
                     ])
+                if let error = error as? ContainerizationError, error.code == .timeout {
+                    // InternetSharing hangs: tell whoever waits for this helper before launchd starts it again.
+                    let refuse = XPCServer.route { _ in throw error }
+                    let failed = XPCServer(
+                        identifier: serviceIdentifier,
+                        routes: [
+                            NetworkRoutes.status.rawValue: refuse,
+                            NetworkRoutes.allocate.rawValue: refuse,
+                            NetworkRoutes.lookup.rawValue: refuse,
+                        ],
+                        log: log
+                    )
+                    try? await Timeout.run(for: .seconds(3)) { try await failed.listen() }
+                }
                 NetworkVmnetHelper.exit(withError: error)
             }
         }
