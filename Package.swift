@@ -473,6 +473,7 @@ let package = Package(
                 "ContainerNetworkClient",
                 "ContainerNetworkServer",
                 "ContainerNetworkVmnetServer",
+                "ContainerOS",
                 "ContainerPersistence",
                 "ContainerPlugin",
                 "ContainerResource",
@@ -526,7 +527,9 @@ let package = Package(
             dependencies: [
                 .product(name: "Logging", package: "swift-log"),
                 .product(name: "ContainerizationExtras", package: "containerization"),
+                "CAuditToken",
                 "ContainerNetworkServer",
+                "ContainerOS",
                 "ContainerResource",
                 "ContainerXPC",
             ],

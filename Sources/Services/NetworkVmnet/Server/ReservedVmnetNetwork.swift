@@ -14,7 +14,9 @@
 // limitations under the License.
 //===----------------------------------------------------------------------===//
 
+import CAuditToken
 import ContainerNetworkServer
+import ContainerOS
 import ContainerResource
 import ContainerXPC
 import ContainerizationError
@@ -89,6 +91,27 @@ public final class ReservedVmnetNetwork: ContainerNetworkServer.Network {
                 ipv6Subnet: networkInfo.ipv6Subnet
             )
             state.network = networkInfo.network
+        }
+    }
+
+    /// Fails if the sender of `message` is signed differently from this process. macOS would refuse to attach its VM
+    /// to the network, and a few such refusals make InternetSharing crash or hang, which breaks all vmnet networks.
+    /// `own` is this process's signer.
+    public static func checkSigner(of message: XPCMessage, own: CodeSigner, log: Logger) throws {
+        var token = audit_token_t()
+        xpc_dictionary_get_audit_token(message.underlying, &token)
+        let client: CodeSigner
+        do {
+            client = try CodeSigner(pid: audit_token_to_pid(token))
+        } catch {
+            log.warning("failed to read the signature of the container runtime", metadata: ["error": "\(error)"])
+            return
+        }
+        guard client == own else {
+            throw ContainerizationError(
+                .invalidState,
+                message: "the container runtime (\(client)) and the network helper (\(own)) have different signatures. "
+                    + "Install both from the same package, then run `container system stop` and `container system start`")
         }
     }
 

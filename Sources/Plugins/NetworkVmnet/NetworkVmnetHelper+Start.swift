@@ -19,6 +19,7 @@ import ContainerLog
 import ContainerNetworkClient
 import ContainerNetworkServer
 import ContainerNetworkVmnetServer
+import ContainerOS
 import ContainerPlugin
 import ContainerResource
 import ContainerXPC
@@ -97,6 +98,8 @@ extension NetworkVmnetHelper {
                     variant: self.variant,
                     log: log
                 )
+                // Now, as this program's file may be replaced later.
+                let signer = variant == .reserved ? try? CodeSigner(pid: getpid()) : nil
                 try await network.start()
                 let service = try await DefaultNetworkService(network: network, log: log)
                 let harness = NetworkHarness(service: service)
@@ -104,7 +107,12 @@ extension NetworkVmnetHelper {
                     identifier: serviceIdentifier,
                     routes: [
                         NetworkRoutes.status.rawValue: XPCServer.route(harness.status),
-                        NetworkRoutes.allocate.rawValue: harness.allocate,
+                        NetworkRoutes.allocate.rawValue: { message, session in
+                            if #available(macOS 26, *), let signer {
+                                try ReservedVmnetNetwork.checkSigner(of: message, own: signer, log: log)
+                            }
+                            return try await harness.allocate(message, session)
+                        },
                         NetworkRoutes.lookup.rawValue: XPCServer.route(harness.lookup),
                     ],
                     log: log
