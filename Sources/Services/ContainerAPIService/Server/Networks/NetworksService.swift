@@ -38,7 +38,6 @@ public actor NetworksService {
         var isLost = false
     }
 
-    private let pluginLoader: PluginLoader
     private let resourceRoot: FilePath
     private let containersService: ContainersService
     private let log: Logger
@@ -46,6 +45,7 @@ public actor NetworksService {
 
     private let store: FilesystemEntityStore<NetworkConfiguration>
     private let networkPlugins: [Plugin]
+    private let helpers: NetworkHelpers
     private var busyNetworks = Set<String>()
 
     /// How long `create` waits for a new network's helper to answer. A helper normally answers in milliseconds, but the
@@ -58,6 +58,8 @@ public actor NetworksService {
     private let stateLock = AsyncLock()
     private var serviceStates = [String: NetworkEntry]()
     private var restores = [String: Task<Void, any Error>]()
+    /// Why stored networks failed to start when the service did.
+    private var startFailures = [String: any Error]()
 
     public init(
         pluginLoader: PluginLoader,
@@ -67,7 +69,22 @@ public actor NetworksService {
         log: Logger,
         debugHelpers: Bool = false,
     ) async throws {
-        self.pluginLoader = pluginLoader
+        try await self.init(
+            pluginLoader: pluginLoader, resourceRoot: resourceRoot, containersService: containersService,
+            defaultNetworkConfiguration: defaultNetworkConfiguration, log: log, debugHelpers: debugHelpers,
+            helpers: .launchd(loader: pluginLoader))
+    }
+
+    init(
+        pluginLoader: PluginLoader,
+        resourceRoot: FilePath,
+        containersService: ContainersService,
+        defaultNetworkConfiguration: NetworkConfiguration,
+        log: Logger,
+        debugHelpers: Bool = false,
+        helpers: NetworkHelpers
+    ) async throws {
+        self.helpers = helpers
         self.resourceRoot = resourceRoot
         self.containersService = containersService
         self.log = log
@@ -90,6 +107,7 @@ public actor NetworksService {
         self.networkPlugins = networkPlugins
 
         let configurations = try await store.list()
+        var hang: (any Error)?
         for configuration in configurations {
             var effectiveConfiguration = configuration
 
@@ -107,30 +125,12 @@ public actor NetworksService {
             // 5 seconds or considerably more from the registration of this first
             // network service to its execution.
             do {
-                let daemon = Self.internetSharing()
-                try await registerService(configuration: effectiveConfiguration)
-                let client = try Self.getClient(configuration: effectiveConfiguration)
-                let started = effectiveConfiguration
-                func ready() async throws -> NetworkStatus {
-                    try await HelperReadiness.awaitReady(
-                        timeout: started.id == NetworkClient.defaultNetworkName ? Self.defaultNetworkReadyTimeout : Self.helperReadyTimeout,
-                        request: { try await client.status() },
-                        expire: { try? await self.deregisterService(configuration: started) }
-                    )
-                }
-                let networkStatus: NetworkStatus
-                do {
-                    networkStatus = try await ready()
-                } catch {
-                    // A helper left from an earlier API server may have been exiting, and kept this one from starting.
-                    log.warning("starting network again", metadata: ["id": "\(started.id)", "error": "\(error)"])
-                    try? await deregisterService(configuration: started)
-                    try await registerService(configuration: started)
-                    networkStatus = try await ready()
-                }
-                serviceStates[effectiveConfiguration.id] = Self.entry(
-                    configuration: effectiveConfiguration, status: networkStatus, client: client, startedAfter: daemon)
+                serviceStates[effectiveConfiguration.id] = try await startStored(effectiveConfiguration, hang: hang)
             } catch {
+                if Self.isHang(error, of: effectiveConfiguration) {
+                    hang = hang ?? error
+                }
+                startFailures[effectiveConfiguration.id] = error
                 log.error(
                     "failed to start network",
                     metadata: [
@@ -143,6 +143,51 @@ public actor NetworksService {
                 }
             }
         }
+    }
+
+    /// Starts a stored network.
+    ///
+    /// - Parameter hang: How an earlier network failed because InternetSharing hangs. A new helper would only wait for
+    ///   it again, but one left from an earlier API server may still have its network.
+    private func startStored(_ configuration: NetworkConfiguration, hang: (any Error)?) async throws -> NetworkEntry {
+        let hang = Self.usesInternetSharing(configuration) ? hang : nil
+        if let hang, (try? await isServiceRegistered(configuration: configuration)) == false {
+            throw ContainerizationError(.timeout, message: "skipped, as another network failed to start: \(hang)")
+        }
+        let daemon = Self.internetSharing()
+        try await registerService(configuration: configuration)
+        let client = try Self.getClient(configuration: configuration)
+        let timeout = configuration.id == NetworkClient.defaultNetworkName ? Self.defaultNetworkReadyTimeout : Self.helperReadyTimeout
+        let status: NetworkStatus
+        do {
+            status = try await awaitHelper(of: configuration, client: client, timeout: timeout)
+        } catch {
+            try? await deregisterService(configuration: configuration)
+            guard hang == nil, !Self.isHang(error, of: configuration) else {
+                throw error
+            }
+            // A helper left from an earlier API server may have been exiting, and kept this one from starting.
+            log.warning("starting network again", metadata: ["id": "\(configuration.id)", "error": "\(error)"])
+            try await registerService(configuration: configuration)
+            status = try await awaitHelper(of: configuration, client: client, timeout: timeout)
+        }
+        return Self.entry(configuration: configuration, status: status, client: client, startedAfter: daemon)
+    }
+
+    /// Waits for a network's helper to report the status, and deregisters it if that takes longer than `timeout`.
+    private func awaitHelper(
+        of configuration: NetworkConfiguration, client: ContainerNetworkClient.NetworkClient, timeout: Duration = helperReadyTimeout
+    ) async throws -> NetworkStatus {
+        try await HelperReadiness.awaitReady(
+            timeout: timeout,
+            request: { try await self.helpers.status(client) },
+            expire: { try? await self.deregisterService(configuration: configuration) }
+        )
+    }
+
+    /// Whether the helper of a network reported that InternetSharing doesn't respond.
+    private static func isHang(_ error: any Error, of configuration: NetworkConfiguration) -> Bool {
+        usesInternetSharing(configuration) && (error as? ContainerizationError)?.code == .timeout
     }
 
     /// List all networks registered with the service.
@@ -196,7 +241,14 @@ public actor NetworksService {
             // version couldn't read. It exists either way, and its record must not be touched.
             if try self.store.hasMetadata(configuration.id) {
                 let path = try self.store.entityPath(configuration.id)
-                let reason = try await self.store.retrieve(configuration.id) == nil ? "its record could not be read" : "it is not running"
+                let reason =
+                    if try await self.store.retrieve(configuration.id) == nil {
+                        "its record could not be read"
+                    } else if let failure = await self.startFailures[configuration.id] {
+                        "it is not running: \(failure)"
+                    } else {
+                        "it is not running"
+                    }
                 throw ContainerizationError(
                     .exists,
                     message: "network \(configuration.id) exists on disk at \(path) but \(reason)"
@@ -223,11 +275,7 @@ public actor NetworksService {
                 // exits and is respawned. A request to it can then wait without ever getting a reply or an error.
                 let networkStatus: NetworkStatus
                 do {
-                    networkStatus = try await HelperReadiness.awaitReady(
-                        timeout: Self.helperReadyTimeout,
-                        request: { try await client.status() },
-                        expire: { try? await self.deregisterService(configuration: configuration) }
-                    )
+                    networkStatus = try await self.awaitHelper(of: configuration, client: client)
                 } catch is HelperReadiness.Expired {
                     throw ContainerizationError(
                         .timeout,
@@ -433,6 +481,9 @@ public actor NetworksService {
     public func plugin(for id: String) async throws -> String {
         try await restoreLostNetworks()[id]?.value
         guard let serviceState = serviceStates[id] else {
+            if let failure = startFailures[id] {
+                throw ContainerizationError(.invalidState, message: "network \(id) is not running: \(failure)")
+            }
             throw ContainerizationError(.notFound, message: "no network for id \(id)")
         }
         guard !serviceState.isLost else {
@@ -507,11 +558,7 @@ public actor NetworksService {
                     ReservedAttachment(hostname: $0.hostname, ipv4Address: $0.ipv4Address.address, ipv6Address: $0.ipv6Address?.address)
                 })
             let client = try Self.getClient(configuration: configuration)
-            let status = try await HelperReadiness.awaitReady(
-                timeout: Self.helperReadyTimeout,
-                request: { try await client.status() },
-                expire: { try? await self.deregisterService(configuration: configuration) }
-            )
+            let status = try await awaitHelper(of: configuration, client: client)
             serviceStates[id] = Self.entry(configuration: entry.configuration, status: status, client: client, startedAfter: daemon)
         } catch {
             try? await deregisterService(configuration: configuration)
@@ -574,13 +621,7 @@ public actor NetworksService {
             throw ContainerizationError(.invalidArgument, message: "unsupported network mode \(configuration.mode.rawValue)")
         }
 
-        guard let networkPlugin = self.networkPlugins.first(where: { $0.name == configuration.plugin }) else {
-            throw ContainerizationError(
-                .notFound,
-                message: "unable to locate network plugin \(configuration.plugin)"
-            )
-        }
-
+        let networkPlugin = try networkPlugin(of: configuration)
         guard let serviceIdentifier = networkPlugin.getMachService(instanceId: configuration.id, type: .network) else {
             throw ContainerizationError(.invalidArgument, message: "unsupported network mode \(configuration.mode.rawValue)")
         }
@@ -643,14 +684,7 @@ public actor NetworksService {
         }
 
         let entityPath = try store.entityPath(configuration.id)
-        try await RuntimeHelpers.offloaded { [pluginLoader, args] in
-            try pluginLoader.registerWithLaunchd(
-                plugin: networkPlugin,
-                pluginStateRoot: URL(filePath: entityPath.string),
-                args: args,
-                instanceId: configuration.id
-            )
-        }
+        try await helpers.register(networkPlugin, configuration.id, URL(filePath: entityPath.string), args)
     }
 
     /// The IDs of `containers` attached to network `id`, by their configuration or, for a container
@@ -663,24 +697,32 @@ public actor NetworksService {
     }
 
     private func deregisterService(configuration: NetworkConfiguration) async throws {
+        try await helpers.deregister(networkPlugin(of: configuration), configuration.id)
+    }
+
+    private func isServiceRegistered(configuration: NetworkConfiguration) async throws -> Bool {
+        try await helpers.isRegistered(networkPlugin(of: configuration), configuration.id)
+    }
+
+    private func networkPlugin(of configuration: NetworkConfiguration) throws -> Plugin {
         guard let networkPlugin = self.networkPlugins.first(where: { $0.name == configuration.plugin }) else {
             throw ContainerizationError(
                 .notFound,
                 message: "unable to locate network plugin \(configuration.plugin)"
             )
         }
-        try await RuntimeHelpers.offloaded { [pluginLoader] in
-            try pluginLoader.deregisterWithLaunchd(plugin: networkPlugin, instanceId: configuration.id)
-        }
+        return networkPlugin
     }
 }
 
 extension NetworksService {
     private func removeServiceState(key: String) {
         self.serviceStates.removeValue(forKey: key)
+        self.startFailures[key] = nil
     }
 
     private func setServiceState(key: String, value: NetworkEntry) {
         self.serviceStates[key] = value
+        self.startFailures[key] = nil
     }
 }

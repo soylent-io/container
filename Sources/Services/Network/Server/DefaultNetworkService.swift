@@ -88,6 +88,7 @@ public actor DefaultNetworkService: NetworkService {
         guard let status = await network.status else {
             throw ContainerizationError(.invalidState, message: "network \(network.id) must be running")
         }
+        try await network.checkAttachable()
 
         let macAddress = macAddress ?? MACAddress((UInt64.random(in: 0...UInt64.max) & 0x0cff_ffff_ffff) | 0xf200_0000_0000)
         // The aliases come over XPC, so check them against the same rules as the API server does,

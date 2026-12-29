@@ -14,7 +14,6 @@
 // limitations under the License.
 //===----------------------------------------------------------------------===//
 
-import ContainerAPIService
 import ContainerPersistence
 import ContainerPlugin
 import ContainerResource
@@ -24,6 +23,8 @@ import Foundation
 import Logging
 import SystemPackage
 import Testing
+
+@testable import ContainerAPIService
 
 /// Tests that `NetworksService.create` refuses a name whose record is already on disk.
 ///
@@ -42,7 +43,7 @@ struct NetworksServiceCreateTests {
         type = "network"
         """
 
-    private let log = Logger(label: "test")
+    private static let log = Logger(label: "test")
 
     /// Installs a network plugin that is never started. `NetworksService` needs one to exist.
     private static func installPlugin(named name: String, appRoot: URL) throws -> URL {
@@ -58,12 +59,12 @@ struct NetworksServiceCreateTests {
         return plugins
     }
 
-    private func makeService(appRoot: URL, pluginName: String) async throws -> NetworksService {
+    static func makeService(appRoot: URL, pluginName: String, helpers: NetworkHelpers? = nil) async throws -> NetworksService {
         let loader = try PluginLoader(
             appRoot: appRoot,
             installRoot: appRoot,
             logRoot: nil,
-            pluginDirectories: [try Self.installPlugin(named: pluginName, appRoot: appRoot)],
+            pluginDirectories: [try installPlugin(named: pluginName, appRoot: appRoot)],
             pluginFactories: [DefaultPluginFactory(logger: log)]
         )
         let containersService = try await ContainersService(
@@ -77,7 +78,8 @@ struct NetworksServiceCreateTests {
             resourceRoot: FilePath(appRoot.path).appending("networks"),
             containersService: containersService,
             defaultNetworkConfiguration: try NetworkConfiguration(name: "default", mode: .nat, plugin: pluginName),
-            log: log
+            log: log,
+            helpers: helpers ?? .launchd(loader: loader)
         )
     }
 
@@ -95,7 +97,7 @@ struct NetworksServiceCreateTests {
             let contents = "{ a record that can't be decoded"
             try contents.write(to: record, atomically: true, encoding: .utf8)
 
-            let service = try await makeService(appRoot: appRoot, pluginName: pluginName)
+            let service = try await Self.makeService(appRoot: appRoot, pluginName: pluginName)
 
             let configuration = try NetworkConfiguration(name: id, mode: .nat, plugin: pluginName)
             await #expect {

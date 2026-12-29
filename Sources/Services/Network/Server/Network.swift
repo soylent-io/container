@@ -37,10 +37,14 @@ public protocol Network: Sendable {
     /// Start the network.
     func start() async throws
 
+    /// Fails if a container that attaches now would get no network.
+    func checkAttachable() async throws
+
     /// Release any host resources the network holds, before the helper exits.
     func stop() async
 }
 
 extension Network {
+    public func checkAttachable() async throws {}
     public func stop() async {}
 }

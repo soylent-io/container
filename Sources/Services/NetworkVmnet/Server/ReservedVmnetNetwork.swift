@@ -56,6 +56,8 @@ public final class ReservedVmnetNetwork: ContainerNetworkServer.Network {
     private let configuration: NetworkConfiguration
     private let stateMutex: Mutex<State>
     private let log: Logger
+    /// Serial, so that calls which block while InternetSharing hangs take one thread at most.
+    private let checkQueue = DispatchQueue(label: "com.apple.container.vmnet.check")
 
     // A stuck InternetSharing never completes a start or stop. launchd allows 20 s to exit.
     private static let createTimeout: Duration = .seconds(10)
@@ -170,41 +172,31 @@ public final class ReservedVmnetNetwork: ContainerNetworkServer.Network {
         case .VMNET_SUCCESS:
             return anchor
         case nil:
-            // Still pending: stop it so a late start can't strand the subnet, and once more if
-            // the stop isn't confirmed and the start completes after all.
-            if await !stopAnchorInterface(anchor, id: id, log: log),
-                await started.wait(timeout: stopTimeout) == .VMNET_SUCCESS
-            {
-                await stopAnchorInterface(anchor, id: id, log: log)
-            }
+            // Still pending: stop it so a late start can't strand the subnet. vmnet runs the stop once the
+            // start is answered, if the helper still runs then.
+            await stopAnchorInterface(anchor, id: id, log: log)
             throw ContainerizationError(.timeout, message: "\(internetSharingHangs) (anchor interface for network \(id) did not start within \(startTimeout))")
         case .some(let status):
             throw ContainerizationError(.unsupported, message: "failed to start anchor interface for network \(id): \(status)")
         }
     }
 
-    /// Returns whether vmnet confirmed the stop.
-    @discardableResult
-    private static func stopAnchorInterface(_ anchor: Anchor, id: String, log: Logger) async -> Bool {
-        // vmnet calls the handler only when the call itself succeeds.
-        let stopped = VmnetCompletion()
-        let status = vmnet_stop_interface(anchor.interface, anchor.queue) { [queue = anchor.queue] status in
-            _ = queue
-            stopped.complete(status)
+    private static func stopAnchorInterface(_ anchor: Anchor, id: String, log: Logger) async {
+        // The call itself blocks while InternetSharing doesn't answer a pending start.
+        let stopped = await completion(within: stopTimeout) { stopped in
+            vmnet_stop_interface(anchor.interface, anchor.queue) { [queue = anchor.queue] status in
+                _ = queue
+                stopped.complete(status)
+            }
         }
-        guard status == .VMNET_SUCCESS else {
-            log.error("failed to schedule anchor interface stop", metadata: ["id": "\(id)", "status": "\(status)"])
-            return false
-        }
-        switch await stopped.wait(timeout: stopTimeout) {
+        switch stopped {
         case .VMNET_SUCCESS:
-            return true
+            break
         case nil:
             log.error("anchor interface did not stop in time", metadata: ["id": "\(id)", "timeout": "\(stopTimeout)"])
         case .some(let status):
             log.error("anchor interface failed to stop", metadata: ["id": "\(id)", "status": "\(status)"])
         }
-        return false
     }
 
     /// Fails if the sender of `message` is signed differently from this process. macOS would refuse to attach its VM
@@ -236,19 +228,56 @@ public final class ReservedVmnetNetwork: ContainerNetworkServer.Network {
         return XPCMessage(object: refObject)
     }
 
+    /// Fails if InternetSharing hangs. macOS would start a VM on the network anyway, but never connect it.
+    public func checkAttachable() async throws {
+        guard let anchor = stateMutex.withLock({ $0.anchor }) else {
+            return
+        }
+        try await Self.checkInternetSharing(id: id, timeout: Self.createTimeout, on: checkQueue) { answered in
+            // InternetSharing handles this in the queue that also attaches VMs. What it answers doesn't matter.
+            vmnet_interface_get_ip_port_forwarding_rules(anchor.interface, UInt8(AF_INET)) { _ in
+                answered.complete(.VMNET_SUCCESS)
+            }
+        }
+    }
+
+    static func checkInternetSharing(
+        id: String, timeout: Duration, on queue: DispatchQueue, ask: @escaping @Sendable (VmnetCompletion) -> vmnet_return_t
+    ) async throws {
+        guard await completion(within: timeout, on: queue, of: ask) != nil else {
+            try Task.checkCancellation()
+            throw ContainerizationError(.timeout, message: "cannot attach to network \(id): \(internetSharingHangs)")
+        }
+    }
+
+    /// Runs `call`, which may block, and waits until it completes the `VmnetCompletion` or returns a failure:
+    /// vmnet calls a handler only when the call itself succeeds. Returns `nil` if that takes longer than `timeout`.
+    private static func completion(
+        within timeout: Duration, on queue: DispatchQueue = .global(), of call: @escaping @Sendable (VmnetCompletion) -> vmnet_return_t
+    ) async -> vmnet_return_t? {
+        let completion = VmnetCompletion()
+        queue.async {
+            let status = call(completion)
+            if status != .VMNET_SUCCESS {
+                completion.complete(status)
+            }
+        }
+        return await completion.wait(timeout: timeout)
+    }
+
     /// Runs `create`, which blocks for as long as InternetSharing doesn't answer, for at most `timeout`.
     static func createNetwork(
         timeout: Duration, _ create: @escaping @Sendable (inout vmnet_return_t) -> vmnet_network_ref?
     ) async throws -> vmnet_network_ref {
         // Written before `created` completes, and read only after.
         nonisolated(unsafe) var network: vmnet_network_ref?
-        let created = VmnetCompletion()
-        DispatchQueue.global().async {
+        let status = await completion(within: timeout) { created in
             var status: vmnet_return_t = .VMNET_SUCCESS
             network = create(&status)
             created.complete(status)
+            return status
         }
-        guard let status = await created.wait(timeout: timeout) else {
+        guard let status else {
             throw ContainerizationError(.timeout, message: internetSharingHangs)
         }
         guard let network, status == .VMNET_SUCCESS else {

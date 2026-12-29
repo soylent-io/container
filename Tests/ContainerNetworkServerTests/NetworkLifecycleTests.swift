@@ -33,12 +33,14 @@ struct NetworkLifecycleTests {
         let failStart: Bool
         let watchedSignal: Int32?
         let status: NetworkStatus?
+        let attachable: Bool
         let calls = Mutex<[String]>([])
 
-        init(failStart: Bool = false, watchedSignal: Int32? = nil, status: NetworkStatus? = nil) {
+        init(failStart: Bool = false, watchedSignal: Int32? = nil, status: NetworkStatus? = nil, attachable: Bool = true) {
             self.failStart = failStart
             self.watchedSignal = watchedSignal
             self.status = status
+            self.attachable = attachable
         }
 
         var id: String { "fake" }
@@ -48,6 +50,10 @@ struct NetworkLifecycleTests {
         func start() async throws {
             calls.withLock { $0.append("start") }
             if failStart { throw Failure() }
+        }
+
+        func checkAttachable() async throws {
+            if !attachable { throw Failure() }
         }
 
         func stop() async {

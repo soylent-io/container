@@ -24,13 +24,13 @@ import Testing
 @testable import ContainerNetworkServer
 
 struct RequestedAddressTests {
-    private func service() async throws -> DefaultNetworkService {
+    private func service(attachable: Bool = true) async throws -> DefaultNetworkService {
         let status = NetworkStatus(
             ipv4Subnet: try CIDRv4("192.168.70.0/24"),
             ipv4Gateway: try IPv4Address("192.168.70.1"),
             ipv6Subnet: try CIDRv6("fd00:70::/64")
         )
-        return try await DefaultNetworkService(network: NetworkLifecycleTests.FakeNetwork(status: status), log: Logger(label: "test"))
+        return try await DefaultNetworkService(network: NetworkLifecycleTests.FakeNetwork(status: status, attachable: attachable), log: Logger(label: "test"))
     }
 
     private func allocate(
@@ -63,6 +63,13 @@ struct RequestedAddressTests {
         let found = try #require(try await service.lookup(name: "a"))
         #expect(found.attachment.ipv4Address == attachment.ipv4Address)
         #expect(found.attachment.ipv6Address == attachment.ipv6Address)
+    }
+
+    @Test func failsIfTheNetworkIsNotAttachable() async throws {
+        let service = try await service(attachable: false)
+        await #expect(throws: NetworkLifecycleTests.Failure.self) { _ = try await self.allocate(service, "a") }
+        let found = try await service.lookup(name: "a")
+        #expect(found == nil)
     }
 
     @Test func addressInUseIsRejected() async throws {
