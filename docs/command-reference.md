@@ -968,7 +968,7 @@ No options.
 
 ### `container network list (ls)`
 
-Lists user-defined networks.
+Lists user-defined networks. A network that failed to start is marked `(not running)`, and its `startError` in the other formats says why. It is started again when a container needs it.
 
 **Usage**
 

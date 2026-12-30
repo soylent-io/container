@@ -16,6 +16,8 @@
 
 import ContainerCommands
 import ContainerResource
+import ContainerizationExtras
+import Foundation
 import Testing
 
 // MARK: - ManagedContainer conformance tests
@@ -37,5 +39,15 @@ struct NetworkResourceDisplayTests {
     func tableHeaderHasTwoColumns() {
         #expect(NetworkResource.tableHeader.count == 2)
         #expect(NetworkResource.tableHeader == ["NETWORK", "SUBNET"])
+    }
+
+    @Test(arguments: [("192.168.70.0/24", "192.168.70.0/24 (not running)"), (nil, "(not running)")])
+    func failedNetworkIsMarked(subnet: String?, column: String) throws {
+        let configuration = try NetworkConfiguration(name: "net1", mode: .nat, ipv4Subnet: subnet.map { try CIDRv4($0) }, plugin: "test")
+        let network = NetworkResource(configuration: configuration, startError: "hangs")
+        #expect(network.tableRow == ["net1", column])
+        let decoded = try JSONDecoder().decode(NetworkResource.self, from: JSONEncoder().encode(network))
+        #expect(decoded.startError == "hangs")
+        #expect(decoded.status.ipv4Subnet == network.status.ipv4Subnet)
     }
 }
