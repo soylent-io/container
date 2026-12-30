@@ -28,7 +28,9 @@ import Synchronization
 /// So the deadline action is `expire`, which should remove the job, and the request itself fails right after.
 enum HelperReadiness {
     /// The helper didn't answer before the deadline, and `expire` was called.
-    struct Expired: Error {}
+    struct Expired: Error, CustomStringConvertible {
+        var description: String { "the network helper did not answer in time, check `container system logs`" }
+    }
 
     private enum State {
         case waiting

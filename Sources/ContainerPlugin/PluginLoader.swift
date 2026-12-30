@@ -302,10 +302,17 @@ extension PluginLoader {
         guard plugin.config.servicesConfig != nil else {
             return
         }
-        let domain = try ServiceManager.getDomainString()
-        let label = "\(domain)/\(plugin.getLaunchdLabel(instanceId: instanceId))"
+        let label = try Self.fullServiceLabel(of: plugin, instanceId: instanceId)
         log?.info("Deregistering plugin", metadata: ["id": "\(plugin.getLaunchdLabel(instanceId: instanceId))"])
         try ServiceManager.deregister(fullServiceLabel: label)
+    }
+
+    public func isRegisteredWithLaunchd(plugin: Plugin, instanceId: String? = nil) throws -> Bool {
+        try ServiceManager.isRegistered(fullServiceLabel: Self.fullServiceLabel(of: plugin, instanceId: instanceId))
+    }
+
+    private static func fullServiceLabel(of plugin: Plugin, instanceId: String?) throws -> String {
+        "\(try ServiceManager.getDomainString())/\(plugin.getLaunchdLabel(instanceId: instanceId))"
     }
 
     public static func filterEnvironment(
