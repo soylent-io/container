@@ -286,7 +286,8 @@ extension APIServer {
                 pluginLoader: pluginLoader,
                 containerSystemConfig: containerSystemConfig,
                 log: log,
-                debugHelpers: debug
+                debugHelpers: debug,
+                remainingHelpers: ContainersService.remainingRuntimeHelpers(loader: pluginLoader)
             )
             let harness = ContainersHarness(service: service, log: log)
 

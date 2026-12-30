@@ -82,6 +82,10 @@ public actor ContainersService {
     private var teardowns: [ContainerLocks.Ticket: String] = [:]
     private let lock: AsyncLock
     private var containers: [String: ContainerState]
+    /// How runs of an earlier API server end, by container ID, for the clients that were waiting for them:
+    /// they may wait again only after the container is stopped or removed. Until the ID is used again.
+    /// Nil if the runtime doesn't know. `finishEarlierRun` must come before the run's helper exits.
+    private var earlierRuns: [String: Task<ExitStatus?, Never>] = [:]
 
     // FIXME: Find a better mechanism for services running on the APIServer to work with each other
     private var networkPlugin: @Sendable (String) async throws -> String? = { _ in nil }
@@ -91,14 +95,16 @@ public actor ContainersService {
         pluginLoader: PluginLoader,
         containerSystemConfig: ContainerSystemConfig,
         log: Logger,
-        debugHelpers: Bool = false
+        debugHelpers: Bool = false,
+        remainingHelpers: [RuntimeHelper]
     ) async throws {
         try await self.init(
             appRoot: appRoot,
             pluginLoader: pluginLoader,
             containerSystemConfig: containerSystemConfig,
             log: log,
-            runtimeHelpers: .launchd(loader: pluginLoader, debug: debugHelpers)
+            runtimeHelpers: .launchd(loader: pluginLoader, debug: debugHelpers),
+            remainingHelpers: remainingHelpers
         )
     }
 
@@ -107,7 +113,9 @@ public actor ContainersService {
         pluginLoader: PluginLoader,
         containerSystemConfig: ContainerSystemConfig,
         log: Logger,
-        runtimeHelpers: RuntimeHelpers
+        runtimeHelpers: RuntimeHelpers,
+        remainingHelpers: [RuntimeHelper],
+        reconnectTimeout: Duration = .seconds(20)
     ) async throws {
         let containerRoot = appRoot.appendingPathComponent("containers")
         try PathUtils.createDirectoryExcludingFromBackup(containerRoot)
@@ -118,7 +126,18 @@ public actor ContainersService {
         self.log = log
         self.runtimeHelpers = runtimeHelpers
         self.runtimePlugins = pluginLoader.findPlugins().filter { $0.hasType(.runtime) }
-        self.containers = try await Self.loadAtBoot(root: containerRoot, loader: pluginLoader, log: log)
+        let (containers, ended) = try await Self.loadAtBoot(
+            root: containerRoot, runtimePlugins: runtimePlugins, helpers: remainingHelpers,
+            reconnector: RuntimeReconnector(helpers: runtimeHelpers, timeout: reconnectTimeout, log: log), log: log)
+        self.containers = containers
+        self.earlierRuns = ended.mapValues { status in Task { status } }
+
+        for (id, container) in containers {
+            guard let client = container.client else { continue }
+            self.containers[id]?.run = try await self.registerRun(of: id)
+            self.earlierRuns[id] = Task { try? await client.wait(id).ifKnown }
+            try await self.trackExit(of: id, client: client)
+        }
     }
 
     public func setNetworksService(_ service: NetworksService) async {
@@ -193,7 +212,9 @@ public actor ContainersService {
         self.containerLocks.release(ticket)
     }
 
-    static func loadAtBoot(root: URL, loader: PluginLoader, log: Logger) async throws -> [String: ContainerState] {
+    static func loadAtBoot(
+        root: URL, runtimePlugins: [Plugin], helpers: [RuntimeHelper], reconnector: RuntimeReconnector, log: Logger
+    ) async throws -> (containers: [String: ContainerState], ended: [String: ExitStatus]) {
         var directories = try FileManager.default.contentsOfDirectory(
             at: root,
             includingPropertiesForKeys: [.isDirectoryKey]
@@ -202,11 +223,15 @@ public actor ContainersService {
             $0.isDirectory
         }
 
-        let runtimePlugins = loader.findPlugins().filter { $0.hasType(.runtime) }
+        let bundles = directories.map { dir in (dir, Result { try Self.getContainerConfiguration(at: dir) }) }
+
+        // Before any bundle is deleted: a VM may run from it.
+        let outcomes = await reconnector.reconnect(to: helpers, containers: bundles.compactMap { try? $0.1.get().0 })
+
         var results = [String: ContainerState]()
-        for dir in directories {
+        for (dir, loaded) in bundles {
             do {
-                let (config, options) = try Self.getContainerConfiguration(at: dir)
+                let (config, options) = try loaded.get()
 
                 guard let plugin = runtimePlugins.first(where: { $0.name == config.runtimeHandler }) else {
                     throw ContainerizationError(
@@ -215,29 +240,17 @@ public actor ContainersService {
                     )
                 }
 
+                if case .running(let state) = outcomes[config.id] {
+                    results[config.id] = state
+                    continue
+                }
+
                 if options?.autoRemove ?? false {
                     log.info(
                         "reap auto-remove container",
                         metadata: [
                             "id": "\(config.id)"
                         ])
-
-                    let label = Self.fullLaunchdServiceLabel(
-                        runtimeName: config.runtimeHandler,
-                        instanceId: config.id)
-
-                    var status: Int32 = -1
-                    try? ServiceManager.deregister(fullServiceLabel: label, status: &status)
-                    if status != 0 {
-                        log.warning(
-                            "failed to deregister service",
-                            metadata: [
-                                "id": "\(config.id)",
-                                "service": "\(label)",
-                                "status": "\(status)",
-                            ]
-                        )
-                    }
 
                     await RuntimeCleanupHook.run(plugin: plugin, root: dir, id: config.id, log: log)
 
@@ -265,7 +278,22 @@ public actor ContainersService {
                     ])
             }
         }
-        return results
+        let ended = outcomes.compactMapValues { if case .ended(let status) = $0 { status } else { nil } }
+        return (results, ended)
+    }
+
+    /// The runtime helpers left from an earlier run of the API server, to pass to the service.
+    /// Without them it would take running containers for stopped, so don't start it if this fails.
+    public static func remainingRuntimeHelpers(loader: PluginLoader) throws -> [RuntimeHelper] {
+        let labels = try ServiceManager.enumerate()
+        return loader.findPlugins().filter { $0.hasType(.runtime) }.flatMap { plugin in
+            Self.instanceIDs(in: labels, of: plugin.getLaunchdLabel()).map { RuntimeHelper(runtime: plugin.name, id: $0) }
+        }
+    }
+
+    /// The instance IDs of the launchd jobs in `labels` that run instances of the service labelled `label`.
+    static func instanceIDs(in labels: [String], of label: String) -> [String] {
+        labels.compactMap { $0.hasPrefix("\(label).") ? String($0.dropFirst(label.count + 1)) : nil }
     }
 
     /// List containers matching the given filters.
@@ -476,6 +504,7 @@ public actor ContainersService {
 
                 try runtimeConfig.writeRuntimeConfiguration()
 
+                await self.forgetEarlierRun(of: configuration.id)
                 let snapshot = ContainerSnapshot(
                     configuration: configuration,
                     status: .stopped,
@@ -539,14 +568,8 @@ public actor ContainersService {
                 let runtimeClient = try await self.runtimeHelpers.connect(id, runtime)
                 try await runtimeClient.bootstrap(stdio: stdio, networkBootstrapInfos: networkBootstrapInfos, dynamicEnv: dynamicEnv)
 
-                let run = UUID()
-                try await self.exitMonitor.registerProcess(
-                    id: id,
-                    onExit: { id, code in try await self.handleContainerExit(id: id, run: run, code: code) }
-                )
-
+                state.run = try await self.registerRun(of: id)
                 state.client = runtimeClient
-                state.run = run
                 await self.setContainerState(id, state, context: context)
             } catch {
                 let label = Self.fullLaunchdServiceLabel(
@@ -636,25 +659,12 @@ public actor ContainersService {
             do {
                 try await client.startProcess(processID)
 
-                let log = self.log
-                let waitFunc: ExitMonitor.WaitHandler = {
-                    log.info("registering container with exit monitor")
-                    let code = try await client.wait(id)
-                    log.info(
-                        "container finished in exit monitor",
-                        metadata: [
-                            "id": "\(id)",
-                            "rc": "\(code)",
-                        ])
-
-                    return code
-                }
-                try await self.exitMonitor.track(id: id, waitingOn: waitFunc)
+                try await self.trackExit(of: id, client: client)
 
                 let sandboxSnapshot = try await client.state()
                 state.snapshot.status = .running
                 state.snapshot.networks = sandboxSnapshot.networks
-                state.snapshot.startedDate = Date()
+                state.snapshot.startedDate = sandboxSnapshot.containers.first?.startedDate ?? Date()
                 await self.setContainerState(id, state, context: context)
             } catch {
                 await self.markTeardown(of: id, context: context)
@@ -796,6 +806,11 @@ public actor ContainersService {
             )
         }
 
+        if Self.isInitProcess(id: id, processID: processID), self.containers[id]?.client == nil,
+            let status = await self.earlierRuns[id]?.value
+        {
+            return status
+        }
         let state = try self._getContainerState(id: id)
         let client = try state.getClient()
         return try await client.wait(processID)
@@ -1090,6 +1105,53 @@ public actor ContainersService {
         try await client.clean(id: id)
     }
 
+    /// Starts a new run of container `id`, whose exit will be handled.
+    private func registerRun(of id: String) async throws -> UUID {
+        let run = UUID()
+        self.forgetEarlierRun(of: id)
+        try await self.exitMonitor.registerProcess(id: id) { id, code in
+            try await self.handleContainerExit(id: id, run: run, code: code)
+        }
+        return run
+    }
+
+    /// Handles the exit of container `id` once its init process ends: see `registerRun`.
+    private func trackExit(of id: String, client: RuntimeClient) async throws {
+        let log = self.log
+        try await self.exitMonitor.track(id: id) {
+            log.info("registering container with exit monitor")
+            let code = try await client.wait(id)
+            log.info(
+                "container finished in exit monitor",
+                metadata: [
+                    "id": "\(id)",
+                    "rc": "\(code)",
+                ])
+
+            return code
+        }
+    }
+
+    private func forgetEarlierRun(of id: String) {
+        self.earlierRuns[id] = nil
+    }
+
+    /// Waits until it is known how the earlier run of stopped container `id` ended. If its helper doesn't tell,
+    /// as after a stop that failed, deregisters the helper, which ends the request.
+    private func finishEarlierRun(of id: String, label: String) async {
+        guard let run = self.earlierRuns[id] else { return }
+        let helpers = self.runtimeHelpers
+        do {
+            _ = try await HelperReadiness.awaitReady(
+                timeout: .seconds(5),
+                request: { await run.value },
+                expire: { try? await helpers.deregister(label) }
+            )
+        } catch {
+            self.log.warning("runtime service didn't report how its container ended", metadata: ["id": "\(id)"])
+        }
+    }
+
     private func handleContainerExit(id: String, run: UUID?, code: ExitStatus? = nil) async throws {
         try await self.withContainerLock(id, isTeardown: true, logMetadata: ["acquirer": "\(#function)", "id": "\(id)"]) { [self] context in
             try await handleContainerExit(id: id, run: run, code: code, context: context)
@@ -1135,6 +1197,7 @@ public actor ContainersService {
         // is already dead (e.g., killed externally), we should still continue
         // with state cleanup.
         if let client = state.client {
+            await self.finishEarlierRun(of: id, label: label)
             do {
                 try await client.shutdown()
             } catch {
@@ -1176,7 +1239,7 @@ public actor ContainersService {
         }
     }
 
-    private static func fullLaunchdServiceLabel(runtimeName: String, instanceId: String) -> String {
+    static func fullLaunchdServiceLabel(runtimeName: String, instanceId: String) -> String {
         "\(Self.launchdDomainString)/\(Self.machServicePrefix).\(runtimeName).\(instanceId)"
     }
 
@@ -1237,6 +1300,7 @@ public actor ContainersService {
                 runtimeName: config.runtimeHandler,
                 instanceId: id
             )
+            await self.finishEarlierRun(of: id, label: label)
             try? await self.runtimeHelpers.deregister(label)
 
             if let plugin {

@@ -44,7 +44,7 @@ enum HelperReadiness {
     ///   - expire: Called at most once, from another task, when the deadline passes. It should remove the helper.
     /// - Returns: What `request` returned.
     /// - Throws: `Expired` if the deadline passed, even if `request` also returned a value or threw a different error
-    ///   as a result. Otherwise, whatever `request` threw.
+    ///   as a result. `expire` has returned by then. Otherwise, whatever `request` threw.
     static func awaitReady<T: Sendable>(
         timeout: Duration,
         request: @Sendable () async throws -> T,
@@ -72,6 +72,7 @@ enum HelperReadiness {
             value = try await request()
         } catch {
             if state.withLock({ $0 == .expired }) {
+                _ = await watchdog.result
                 throw Expired()
             }
             throw error
@@ -85,6 +86,7 @@ enum HelperReadiness {
             return true
         }
         guard answeredInTime else {
+            _ = await watchdog.result
             throw Expired()
         }
         return value

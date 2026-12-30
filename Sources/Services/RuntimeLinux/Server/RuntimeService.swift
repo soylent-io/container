@@ -49,6 +49,7 @@ public actor RuntimeService {
     private var isCleaning = false
     private let log: Logging.Logger
     private var state: State = .created
+    private var startedDate: Date?
     private var processes: [String: ProcessInfo] = [:]
     private var socketForwarders: [SocketForwarderResult] = []
     private var networkSessions: [XPCClientSession] = []
@@ -350,7 +351,7 @@ public actor RuntimeService {
                 return false
             }
             try await self.startInitProcess(lock: lock)
-            await self.setState(.running)
+            await self.setStarted()
             return true
         }
 
@@ -513,7 +514,8 @@ public actor RuntimeService {
             cs = ContainerSnapshot(
                 configuration: ctr.config,
                 status: RuntimeStatus.running,
-                networks: networks
+                networks: networks,
+                startedDate: startedDate
             )
         }
 
@@ -549,6 +551,7 @@ public actor RuntimeService {
         return try await self.lock.withLock { _ in
             switch await self.state {
             case .running, .booted:
+                let wasStarted = await self.state == .running
                 await self.setState(.stopping)
 
                 let ctr = try await self.getContainer()
@@ -562,7 +565,8 @@ public actor RuntimeService {
                     if case .stopped = await self.state {
                         return message.reply()
                     }
-                    try await self.cleanUpContainer(containerInfo: ctr, exitStatus: exitStatus)
+                    // A process that never started has no status.
+                    try await self.cleanUpContainer(containerInfo: ctr, exitStatus: wasStarted ? exitStatus : ExitStatus(exitCode: -1))
                 } catch {
                     self.log.error("failed to clean up container", metadata: ["error": "\(error)"])
                 }
@@ -1693,9 +1697,18 @@ struct MultiWriter: Writer {
         }
     }
 
+    /// Writes to every handle, so that the container's log goes on when its client is gone.
     func write(_ data: Data) throws {
+        var failure: (any Error)?
         for handle in handles {
-            try handle.write(contentsOf: data)
+            do {
+                try handle.write(contentsOf: data)
+            } catch {
+                failure = failure ?? error
+            }
+        }
+        if let failure {
+            throw failure
         }
     }
 }
@@ -1805,6 +1818,11 @@ extension RuntimeService {
         /// .shuttingDown will be the last state the runtime service will ever be in. Shortly
         /// afterwards the process will exit.
         case shuttingDown
+    }
+
+    private func setStarted() {
+        self.startedDate = Date()
+        self.setState(.running)
     }
 
     func setState(_ new: State) {

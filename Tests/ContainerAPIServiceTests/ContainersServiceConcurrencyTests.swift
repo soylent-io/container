@@ -58,7 +58,7 @@ struct ContainersServiceConcurrencyTests {
 
         /// Makes the service remove container `id` when it exits.
         func autoRemove(_ id: String) throws {
-            try ContainerResource.Bundle(path: bundle(id)).write(filename: "options.json", value: ContainerCreateOptions(autoRemove: true))
+            try Fixture.autoRemove(at: bundle(id))
         }
 
         func bundle(_ id: String) -> URL {
@@ -71,7 +71,7 @@ struct ContainersServiceConcurrencyTests {
 
         /// Waits until the runtime was asked for `step`, which it holds.
         func reached(_ step: FakeRuntime.Step) async throws {
-            try await eventually("\(step)") { await runtime.isHeld(step) }
+            try await Fixture.eventually("\(step)") { await runtime.isHeld(step) }
         }
     }
 
@@ -96,7 +96,7 @@ struct ContainersServiceConcurrencyTests {
 
         /// The outcome, which must come without anything held being released.
         func value() async throws {
-            try await eventually("operation finishes") { await self.result != nil }
+            try await Fixture.eventually("operation finishes") { await self.result != nil }
             try result?.get()
         }
 
@@ -107,30 +107,10 @@ struct ContainersServiceConcurrencyTests {
         }
     }
 
-    private struct TimedOut: Error {
-        let what: String
-    }
-
-    private static func eventually(_ what: String, _ condition: @Sendable () async throws -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(20)
-        while try await !condition() {
-            guard ContinuousClock.now < deadline else {
-                throw TimedOut(what: what)
-            }
-            try await Task.sleep(for: .milliseconds(2))
-        }
-    }
-
     private static func withHost(_ containers: [ContainerConfiguration], _ body: @escaping @Sendable (Host) async throws -> Void) async throws {
         try await TemporaryStorage.withTempDir { root in
             let host = try await Host(appRoot: URL(fileURLWithPath: root.string), containers: containers)
-            do {
-                try await body(host)
-            } catch {
-                await host.runtime.releaseAll()
-                throw error
-            }
-            await host.runtime.releaseAll()
+            try await host.runtime.releasingAll { try await body(host) }
         }
     }
 
@@ -269,8 +249,8 @@ struct ContainersServiceConcurrencyTests {
             }
             try await stop.value()
             #expect(try await host.status("a") == .stopped)
-            try await Self.eventually("b is stopped") { try await host.status("b") == .stopped }
-            try await Self.eventually("helpers are gone") { await host.runtime.helpers.isEmpty }
+            try await Fixture.eventually("b is stopped") { try await host.status("b") == .stopped }
+            try await Fixture.eventually("helpers are gone") { await host.runtime.helpers.isEmpty }
             try await host.start("a")
             try await host.start("b")
         }
@@ -294,7 +274,7 @@ struct ContainersServiceConcurrencyTests {
 
             // The second run's own exit still counts.
             await host.runtime.exit(id)
-            try await Self.eventually("\(id) is stopped") { try await host.status(id) == .stopped }
+            try await Fixture.eventually("\(id) is stopped") { try await host.status(id) == .stopped }
         }
     }
 
@@ -307,7 +287,7 @@ struct ContainersServiceConcurrencyTests {
             try await host.reached(.stop("a"))
             // It exits by itself and starts again before the stop returns.
             await host.runtime.exit("a")
-            try await Self.eventually("a is stopped") { await host.runtime.helpers.isEmpty }
+            try await Fixture.eventually("a is stopped") { await host.runtime.helpers.isEmpty }
             try await host.start("a")
             await host.runtime.release(.stop("a"))
             try await stop.value()
@@ -481,7 +461,7 @@ struct ContainersServiceConcurrencyTests {
                 try await host.service.delete(id: id, force: true)
             }
             #expect(try await host.service.list().isEmpty)
-            try await Self.eventually("helpers are gone") { await host.runtime.helpers.isEmpty }
+            try await Fixture.eventually("helpers are gone") { await host.runtime.helpers.isEmpty }
         }
     }
 }

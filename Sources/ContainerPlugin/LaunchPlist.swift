@@ -26,6 +26,29 @@ public struct LaunchPlist: Encodable {
         case System
     }
 
+    /// When launchd starts a job again without demand for it.
+    public enum KeepAlive: Encodable, Sendable {
+        case always
+        /// After a signal such as SIGTRAP or SIGSEGV, at most every 10 seconds. Not after SIGKILL, nor after
+        /// an exit with any status.
+        case afterCrash
+
+        private enum CodingKeys: String, CodingKey {
+            case crashed = "Crashed"
+        }
+
+        public func encode(to encoder: any Encoder) throws {
+            switch self {
+            case .always:
+                var container = encoder.singleValueContainer()
+                try container.encode(true)
+            case .afterCrash:
+                var container = encoder.container(keyedBy: CodingKeys.self)
+                try container.encode(true, forKey: .crashed)
+            }
+        }
+    }
+
     public let label: String
     public let arguments: [String]
 
@@ -40,7 +63,7 @@ public struct LaunchPlist: Encodable {
     public let stderr: String?
     public let disabled: Bool?
     public let program: String?
-    public let keepAlive: Bool?
+    public let keepAlive: KeepAlive?
     public let machServices: [String: Bool]?
     public let waitForDebugger: Bool?
 
@@ -92,7 +115,7 @@ public struct LaunchPlist: Encodable {
         stderr: String? = nil,
         disabled: Bool? = nil,
         program: String? = nil,
-        keepAlive: Bool? = nil,
+        keepAlive: KeepAlive? = nil,
         machServices: [String]? = nil,
         waitForDebugger: Bool? = nil
     ) {

@@ -176,6 +176,7 @@ let package = Package(
                 .product(name: "ContainerizationOCI", package: "containerization"),
                 "ContainerAPIClient",
                 "ContainerCommands",
+                "ContainerPlugin",
                 "ContainerResource",
                 .product(name: "SystemPackage", package: "swift-system"),
             ]
@@ -574,6 +575,12 @@ let package = Package(
                 "SocketForwarder",
             ],
             path: "Sources/Services/RuntimeLinux/Server"
+        ),
+        .testTarget(
+            name: "ContainerRuntimeLinuxServerTests",
+            dependencies: [
+                "ContainerRuntimeLinuxServer"
+            ]
         ),
         .target(
             name: "ContainerRuntimeClient",
