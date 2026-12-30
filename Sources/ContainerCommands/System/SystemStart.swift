@@ -113,14 +113,7 @@ extension Application {
             if let logRoot {
                 env[LogRoot.environmentName] = logRoot.string
             }
-            let plist = LaunchPlist(
-                label: "com.apple.container.apiserver",
-                arguments: args,
-                environment: env,
-                limitLoadToSessionType: [.Aqua, .Background, .System],
-                runAtLoad: true,
-                machServices: ["com.apple.container.apiserver"]
-            )
+            let plist = Self.apiServerPlist(arguments: args, environment: env)
 
             let plistPath = apiServerDataPath.appending(FilePath.Component("apiserver.plist"))
             let plistURL = URL(fileURLWithPath: plistPath.string)
@@ -165,6 +158,20 @@ extension Application {
                 kernelURL: containerSystemConfig.kernel.url,
                 kernelBinaryPath: containerSystemConfig.kernel.binaryPath,
                 kernelDigest: containerSystemConfig.kernel.digest)
+        }
+
+        static func apiServerPlist(arguments: [String], environment: [String: String]) -> LaunchPlist {
+            LaunchPlist(
+                label: "com.apple.container.apiserver",
+                arguments: arguments,
+                environment: environment,
+                limitLoadToSessionType: [.Aqua, .Background, .System],
+                runAtLoad: true,
+                // Containers keep running. A server that exits with an error, as when it fails to start, isn't
+                // started again.
+                keepAlive: .afterCrash,
+                machServices: ["com.apple.container.apiserver"]
+            )
         }
 
         private func installInitialFilesystem(initImage: String) async throws {

@@ -47,6 +47,8 @@ if $ALL_DOMAINS; then
         if [ "$domain" = "system" ] && [ "$uid" -ne 0 ]; then
             continue
         fi
+        # First, as it registers others.
+        launchctl bootout "$domain/com.apple.container.apiserver" 2>/dev/null || true
         launchctl print "$domain" 2>/dev/null \
             | grep -oE 'com\.apple\.container\.[^ ]+' \
             | sort -u \
@@ -70,6 +72,8 @@ else
         exit 1
     fi
 
+    # First, as it registers others.
+    launchctl bootout "$domain_string/com.apple.container.apiserver" 2>/dev/null || true
     launchctl list | grep -e 'com\.apple\.container\W' | awk '{print $3}' \
         | xargs -I % sh -c 'launchctl bootout '"$domain_string"'/% 2>/dev/null || true'
 fi

@@ -57,7 +57,7 @@ extension Application {
                 log.info("checking if APIServer is alive")
                 _ = try await ClientHealthCheck.ping(timeout: .seconds(5))
             } catch {
-                log.info("APIServer health check failed, skipping bootout")
+                log.info("APIServer health check failed, not waiting for containers to stop")
                 running = false
             }
 
@@ -88,12 +88,23 @@ extension Application {
                         }
                         try await Task.sleep(for: .seconds(1))
                     }
-
-                    log.info("stopping service", metadata: ["label": "\(fullLabel)"])
-                    try ServiceManager.deregister(fullServiceLabel: fullLabel)
                 } catch {
                     log.warning("failed to wait for all containers", metadata: ["error": "\(error)"])
                 }
+            }
+
+            // Before the others are listed, also if it doesn't answer: one that is starting after a crash
+            // would register more.
+            do {
+                if try ServiceManager.isRegistered(fullServiceLabel: fullLabel) {
+                    log.info("stopping service", metadata: ["label": "\(fullLabel)"])
+                    try ServiceManager.deregister(fullServiceLabel: fullLabel)
+                    if try ServiceManager.isRegistered(fullServiceLabel: fullLabel) {
+                        log.warning("service is still registered", metadata: ["label": "\(fullLabel)"])
+                    }
+                }
+            } catch {
+                log.warning("failed to stop service", metadata: ["label": "\(fullLabel)", "error": "\(error)"])
             }
 
             // Note: The assumption here is that we would have registered the launchd services
@@ -101,7 +112,6 @@ extension Application {
             // if somehow the launchd domain changed, XPC interactions would not be possible.
             try ServiceManager.enumerate()
                 .filter { $0.hasPrefix(prefix) }
-                .filter { $0 != fullLabel }
                 .map { "\(launchdDomainString)/\($0)" }
                 .forEach {
                     log.info("stopping service", metadata: ["label": "\($0)"])

@@ -177,6 +177,7 @@ let package = Package(
                 .product(name: "ContainerizationOCI", package: "containerization"),
                 "ContainerAPIClient",
                 "ContainerCommands",
+                "ContainerPlugin",
                 "ContainerResource",
                 .product(name: "SystemPackage", package: "swift-system"),
             ]
