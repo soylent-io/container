@@ -106,14 +106,36 @@ struct ClientProcessImpl: ClientProcess, Sendable {
         try await xpcClient.send(request)
     }
 
-    /// Wait for the process to exit.
+    /// Wait for the process to exit. It keeps running if the API server crashes, so then wait again.
     public func wait() async throws -> Int32 {
-        let request = XPCMessage(route: .containerWait)
-        request.set(key: .id, value: containerId)
-        request.set(key: .processIdentifier, value: id)
+        try await Self.retryingInterrupted {
+            let request = XPCMessage(route: .containerWait)
+            request.set(key: .id, value: containerId)
+            request.set(key: .processIdentifier, value: id)
 
-        let response = try await xpcClient.send(request)
-        let code = response.int64(key: .exitCode)
-        return Int32(code)
+            let response = try await xpcClient.send(request)
+            let code = response.int64(key: .exitCode)
+            return Int32(code)
+        }
+    }
+
+    /// Runs `body` again when its connection breaks, up to `limit` times in a row. An attempt that lasted
+    /// for `reset` starts the count again.
+    static func retryingInterrupted<T>(limit: Int = 5, reset: Duration = .seconds(60), _ body: () async throws -> T) async throws -> T {
+        var retries = 0
+        while true {
+            let start = ContinuousClock.now
+            do {
+                return try await body()
+            } catch let error as ContainerizationError where error.code == .interrupted {
+                if ContinuousClock.now - start >= reset {
+                    retries = 0
+                }
+                guard retries < limit, !Task.isCancelled else {
+                    throw error
+                }
+                retries += 1
+            }
+        }
     }
 }

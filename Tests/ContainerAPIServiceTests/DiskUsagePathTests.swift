@@ -43,7 +43,8 @@ struct DiskUsagePathTests {
             appRoot: appRoot,
             pluginLoader: pluginLoader,
             containerSystemConfig: ContainerSystemConfig(),
-            log: log
+            log: log,
+            remainingHelpers: []
         )
     }
 

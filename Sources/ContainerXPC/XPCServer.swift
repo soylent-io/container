@@ -241,6 +241,14 @@ public struct XPCServer: Sendable {
                 }
                 xpc_connection_send_message(connection, reply.underlying)
             }
+        } else {
+            // A client of another version may know more routes. Without a reply it would wait forever.
+            log.error("invalid request - unknown route", metadata: ["route": "\(route)"])
+            Self.replyWithError(
+                connection: connection,
+                object: object,
+                err: ContainerizationError(.unsupported, message: "unknown route \(route)")
+            )
         }
     }
 

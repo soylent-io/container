@@ -38,6 +38,8 @@ actor FakeRuntime {
         case deregister(String)
     }
 
+    static let startedDate = Date(timeIntervalSince1970: 1_000_000)
+
     private(set) var steps: [Step] = []
     /// The containers whose helper is registered.
     private(set) var helpers: Set<String> = []
@@ -50,6 +52,10 @@ actor FakeRuntime {
     private var runs: [String: Int] = [:]
     private var running: Set<Run> = []
     private var exits: [Run: [CheckedContinuation<Void, Never>]] = [:]
+    /// What containers report instead of being stopped or running.
+    private var statuses: [String: RuntimeStatus] = [:]
+    /// The exit codes of containers whose isn't 0.
+    private var exitCodes: [String: Int64] = [:]
     private var held: [Step: [CheckedContinuation<Void, Never>]] = [:]
     private var failing: [Step: ContainerizationError.Code] = [:]
 
@@ -73,13 +79,43 @@ actor FakeRuntime {
         }
     }
 
+    /// Runs `body`, and releases what it left held.
+    nonisolated func releasingAll(_ body: () async throws -> Void) async throws {
+        do {
+            try await body()
+        } catch {
+            await releaseAll()
+            throw error
+        }
+        await releaseAll()
+    }
+
     /// Makes the next `step` fail.
     func fail(_ step: Step, _ code: ContainerizationError.Code = .internalError) {
         failing[step] = code
     }
 
+    func isRunning(_ id: String) -> Bool {
+        running.contains { $0.id == id }
+    }
+
+    /// Runs container `id` in the helper of `pod`, or its own, as an earlier API server left it.
+    func leaveRunning(_ id: String, in pod: String? = nil, status: RuntimeStatus = .running, exitCode code: Int64 = 0) {
+        exitCodes[id] = code
+        helpers.insert(pod ?? id)
+        running.insert(Run(id: id, number: runs[id, default: 0]))
+        statuses[id] = status
+    }
+
+    /// Leaves the helper of container `id`, which doesn't run: it exited with `code`, or never ran.
+    func leaveHelper(_ id: String, exitCode code: Int64 = -1) {
+        helpers.insert(id)
+        exitCodes[id] = code
+    }
+
     /// Ends the init process of container `id`.
-    func exit(_ id: String) {
+    func exit(_ id: String, code: Int64 = 0) {
+        exitCodes[id] = code
         exit(Run(id: id, number: runs[id, default: 0]))
     }
 
@@ -117,11 +153,12 @@ actor FakeRuntime {
         }
     }
 
-    private func wait(_ run: Run) async throws {
+    private func wait(_ run: Run) async throws -> Int64 {
         if running.contains(run) {
             await withCheckedContinuation { exits[run, default: []].append($0) }
         }
         try await self.run(.exit(run.id))
+        return exitCodes[run.id] ?? 0
     }
 
     private func stop(_ run: Run) async throws {
@@ -131,7 +168,13 @@ actor FakeRuntime {
 
     private func snapshot(_ run: Run) async throws -> SandboxSnapshot {
         try await self.run(.state(run.id))
-        return SandboxSnapshot(status: running.contains(run) ? .running : .stopped, networks: [], containers: [])
+        guard running.contains(run) else {
+            return SandboxSnapshot(status: .stopped, networks: [], containers: [])
+        }
+        let status = statuses[run.id] ?? .running
+        let container = ContainerSnapshot(
+            configuration: ContainersServiceFixture.configuration(id: run.id), status: status, networks: [], startedDate: Self.startedDate)
+        return SandboxSnapshot(status: status, networks: [], containers: [container])
     }
 
     private func requireHelper(_ id: String) throws {
@@ -142,7 +185,10 @@ actor FakeRuntime {
 
     private func connect(_ id: String, runtime: String, helper: String) throws -> RuntimeClient {
         try requireHelper(helper)
-        runs[id, default: 0] += 1
+        // The service of a container that runs is still there.
+        if !running.contains(Run(id: id, number: runs[id, default: 0])) {
+            runs[id, default: 0] += 1
+        }
         let run = Run(id: id, number: runs[id, default: 0])
         // Each handles a request and returns what to set in the reply, which can only be created once.
         typealias Reply = @Sendable (XPCMessage) -> Void
@@ -160,15 +206,20 @@ actor FakeRuntime {
                 try await self.stop(run)
                 return empty
             },
+            .kill: { _ in
+                await self.exit(run)
+                return empty
+            },
             .shutdown: { _ in empty },
             .state: { _ in
                 let snapshot = try JSONEncoder().encode(await self.snapshot(run))
                 return { $0.set(key: RuntimeKeys.snapshot.rawValue, value: snapshot) }
             },
             .wait: { _ in
-                try await self.wait(run)
+                let code = try await self.wait(run)
+                try await self.requireHelper(helper)
                 return {
-                    $0.set(key: RuntimeKeys.exitCode.rawValue, value: Int64(0))
+                    $0.set(key: RuntimeKeys.exitCode.rawValue, value: code)
                     $0.set(key: RuntimeKeys.exitedAt.rawValue, value: Date())
                 }
             },

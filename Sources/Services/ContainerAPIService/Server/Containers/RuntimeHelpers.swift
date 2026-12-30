@@ -17,6 +17,7 @@
 import ContainerPlugin
 import ContainerResource
 import ContainerRuntimeClient
+import ContainerizationError
 import Foundation
 
 /// How `ContainersService` starts, reaches and stops the runtime helpers that run VMs. Tests replace it.
@@ -47,7 +48,14 @@ struct RuntimeHelpers: Sendable {
                 }
             },
             deregister: { label in
-                try await offloaded { try ServiceManager.deregister(fullServiceLabel: label) }
+                try await offloaded {
+                    var status: Int32 = 0
+                    try ServiceManager.deregister(fullServiceLabel: label, status: &status)
+                    // It also fails for a helper that isn't registered.
+                    if status != 0, try ServiceManager.isRegistered(fullServiceLabel: label) {
+                        throw ContainerizationError(.internalError, message: "command `launchctl bootout \(label)` failed with status \(status)")
+                    }
+                }
             },
             connect: { id, runtime, guest in
                 try await RuntimeClient.create(id: id, runtime: runtime, guest: guest)

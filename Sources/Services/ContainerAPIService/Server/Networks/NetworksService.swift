@@ -739,7 +739,8 @@ public actor NetworksService {
         NetworkClient(id: configuration.id, plugin: configuration.plugin)
     }
 
-    private func registerService(configuration: NetworkConfiguration, attached: [ReservedAttachment] = []) async throws {
+    /// Containers that run keep their addresses, `attached`: by default those the containers service knows.
+    private func registerService(configuration: NetworkConfiguration, attached: [ReservedAttachment]? = nil) async throws {
         guard configuration.mode == .nat || configuration.mode == .hostOnly else {
             throw ContainerizationError(.invalidArgument, message: "unsupported network mode \(configuration.mode.rawValue)")
         }
@@ -802,7 +803,13 @@ public actor NetworksService {
         if let variant = configuration.options["variant"] {
             args += ["--variant", variant]
         }
-        for attachment in attached {
+        let reserved: [ReservedAttachment]
+        if let attached {
+            reserved = attached
+        } else {
+            reserved = await containersService.reservedAttachments(to: configuration.id)
+        }
+        for attachment in reserved {
             args += ["--attached", attachment.description]
         }
 

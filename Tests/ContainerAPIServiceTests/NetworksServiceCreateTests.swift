@@ -71,7 +71,8 @@ struct NetworksServiceCreateTests {
             appRoot: appRoot,
             pluginLoader: loader,
             containerSystemConfig: ContainerSystemConfig(),
-            log: log
+            log: log,
+            remainingHelpers: []
         )
         return try await NetworksService(
             pluginLoader: loader,

@@ -23,6 +23,44 @@ import Testing
 
 struct ClientProcessTests {
     @Test
+    func waitIsRetriedWhenTheConnectionBreaks() async throws {
+        var attempts = 0
+        let code = try await ClientProcessImpl.retryingInterrupted {
+            attempts += 1
+            guard attempts > 2 else {
+                throw ContainerizationError(.interrupted, message: "crashed")
+            }
+            return 7
+        }
+        #expect(code == 7)
+        #expect(attempts == 3)
+    }
+
+    @Test(arguments: [(ContainerizationError.Code.interrupted, 3), (.notFound, 1)])
+    func waitGivesUp(code: ContainerizationError.Code, expected: Int) async {
+        var attempts = 0
+        await #expect(throws: ContainerizationError.self) {
+            try await ClientProcessImpl.retryingInterrupted(limit: 2) {
+                attempts += 1
+                throw ContainerizationError(code, message: "failed")
+            }
+        }
+        #expect(attempts == expected)
+    }
+
+    @Test
+    func longWaitsAreRetriedWithoutLimit() async throws {
+        var attempts = 0
+        try await ClientProcessImpl.retryingInterrupted(limit: 1, reset: .zero) {
+            attempts += 1
+            guard attempts > 5 else {
+                throw ContainerizationError(.interrupted, message: "crashed")
+            }
+        }
+        #expect(attempts == 6)
+    }
+
+    @Test
     func killRequestEncodesSignalAsString() throws {
         let request = try ClientProcessImpl.killRequest(
             containerId: "container-id",

@@ -111,7 +111,9 @@ enum ContainersServiceFixture {
         return config
     }
 
-    static func makeService(appRoot: URL, runtimeHelpers: RuntimeHelpers? = nil) async throws -> ContainersService {
+    static func makeService(
+        appRoot: URL, runtimeHelpers: RuntimeHelpers? = nil, remainingHelpers: [String] = [], reconnectTimeout: Duration = .seconds(20)
+    ) async throws -> ContainersService {
         let pluginLoader = try PluginLoader(
             appRoot: appRoot,
             installRoot: appRoot,
@@ -124,8 +126,29 @@ enum ContainersServiceFixture {
             pluginLoader: pluginLoader,
             containerSystemConfig: ContainerSystemConfig(dns: DNSConfig(domain: "test")),
             log: Self.log,
-            runtimeHelpers: runtimeHelpers ?? .launchd(loader: pluginLoader, debug: false)
+            runtimeHelpers: runtimeHelpers ?? .launchd(loader: pluginLoader, debug: false),
+            remainingHelpers: remainingHelpers.map { RuntimeHelper(runtime: Self.runtimeName, id: $0) },
+            reconnectTimeout: reconnectTimeout
         )
+    }
+
+    /// Makes the service remove the container of the bundle at `path` when it exits.
+    static func autoRemove(at path: URL) throws {
+        try ContainerResource.Bundle(path: path).write(filename: "options.json", value: ContainerCreateOptions(autoRemove: true))
+    }
+
+    private struct TimedOut: Error {
+        let what: String
+    }
+
+    static func eventually(_ what: String, _ condition: @Sendable () async throws -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(20)
+        while try await !condition() {
+            guard ContinuousClock.now < deadline else {
+                throw TimedOut(what: what)
+            }
+            try await Task.sleep(for: .milliseconds(2))
+        }
     }
 
     static func expectError(_ code: ContainerizationError.Code, _ body: () async throws -> Void) async {

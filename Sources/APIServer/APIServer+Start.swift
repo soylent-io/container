@@ -281,13 +281,13 @@ extension APIServer {
 
             // TODO: Remove when we convert ContainersService to FilePath
             let appRootURL = URL(fileURLWithPath: appRoot.string)
-            ContainersService.deregisterRuntimeHelpers(loader: pluginLoader, log: log)
             let service = try await ContainersService(
                 appRoot: appRootURL,
                 pluginLoader: pluginLoader,
                 containerSystemConfig: containerSystemConfig,
                 log: log,
-                debugHelpers: debug
+                debugHelpers: debug,
+                remainingHelpers: ContainersService.remainingRuntimeHelpers(loader: pluginLoader)
             )
             let harness = ContainersHarness(service: service, log: log)
 
