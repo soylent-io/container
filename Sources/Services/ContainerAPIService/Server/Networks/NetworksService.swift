@@ -34,6 +34,11 @@ public actor NetworksService {
         var client: ContainerNetworkClient.NetworkClient
     }
 
+    private struct FailedNetwork {
+        var configuration: NetworkConfiguration
+        var error: any Error
+    }
+
     private let resourceRoot: FilePath
     private let containersService: ContainersService
     private let log: Logger
@@ -53,8 +58,10 @@ public actor NetworksService {
 
     private let stateLock = AsyncLock()
     private var serviceStates = [String: NetworkEntry]()
-    /// Why networks failed to start when the service did.
-    private var startFailures = [String: any Error]()
+    /// Stored networks that aren't running, as their last start failed. A container that needs one starts it again.
+    private var failedNetworks = [String: FailedNetwork]()
+    /// The starts of failed networks that are under way.
+    private var starts = [String: Task<Void, any Error>]()
 
     public init(
         pluginLoader: PluginLoader,
@@ -102,7 +109,7 @@ public actor NetworksService {
         self.networkPlugins = networkPlugins
 
         let configurations = try await store.list()
-        var hang: (id: String, error: any Error)?
+        var hang: FailedNetwork?
         for configuration in configurations {
             var effectiveConfiguration = configuration
 
@@ -122,8 +129,9 @@ public actor NetworksService {
             do {
                 serviceStates[effectiveConfiguration.id] = try await startStored(effectiveConfiguration, hang: hang)
             } catch {
+                let failed = FailedNetwork(configuration: effectiveConfiguration, error: error)
                 if Self.isHang(error, of: effectiveConfiguration) {
-                    hang = hang ?? (effectiveConfiguration.id, error)
+                    hang = hang ?? failed
                 }
                 log.error(
                     "failed to start network",
@@ -131,7 +139,7 @@ public actor NetworksService {
                         "id": "\(effectiveConfiguration.id)",
                         "error": "\(error)",
                     ])
-                startFailures[effectiveConfiguration.id] = error
+                failedNetworks[effectiveConfiguration.id] = failed
                 // The API server doesn't start without it.
                 if effectiveConfiguration.id == NetworkClient.defaultNetworkName {
                     throw error
@@ -144,11 +152,11 @@ public actor NetworksService {
     ///
     /// - Parameter hang: How an earlier network failed because InternetSharing hangs. A new helper would only wait for
     ///   it again, but one left from an earlier API server may still have its network.
-    private func startStored(_ configuration: NetworkConfiguration, hang: (id: String, error: any Error)?) async throws -> NetworkEntry {
+    private func startStored(_ configuration: NetworkConfiguration, hang: FailedNetwork?) async throws -> NetworkEntry {
         if let hang, Self.usesInternetSharing(configuration), (try? isServiceRegistered(configuration: configuration)) == false {
-            throw ContainerizationError(.timeout, message: "skipped, as network \(hang.id) failed to start: \(hang.error)")
+            throw ContainerizationError(.timeout, message: "skipped, as network \(hang.configuration.id) failed to start: \(hang.error)")
         }
-        let isFirst = serviceStates.isEmpty && startFailures.isEmpty
+        let isFirst = serviceStates.isEmpty && failedNetworks.isEmpty
         let isDefault = configuration.id == NetworkClient.defaultNetworkName
         return try await start(configuration, timeout: isFirst || isDefault ? Self.startupReadyTimeout : Self.helperReadyTimeout)
     }
@@ -194,14 +202,14 @@ public actor NetworksService {
         return configuration.plugin == "container-network-vmnet" && configuration.options["variant"] != "allocationOnly"
     }
 
-    /// List all networks registered with the service.
+    /// List all networks, including those that failed to start.
     public func list() async throws -> [NetworkResource] {
         log.debug("NetworksService: enter", metadata: ["func": "\(#function)"])
         defer { log.debug("NetworksService: exit", metadata: ["func": "\(#function)"]) }
 
-        return serviceStates.values
-            .map { NetworkResource(configuration: $0.configuration, status: $0.status) }
-            .sorted { $0.id < $1.id }
+        let running = serviceStates.values.map { NetworkResource(configuration: $0.configuration, status: $0.status) }
+        let failed = failedNetworks.values.map { NetworkResource(configuration: $0.configuration, startError: "\($0.error)") }
+        return (running + failed).sorted { $0.id < $1.id }
     }
 
     /// Create a new network from the provided configuration.
@@ -245,12 +253,20 @@ public actor NetworksService {
             // version couldn't read. It exists either way, and its record must not be touched.
             if try self.store.hasMetadata(configuration.id) {
                 let path = try self.store.entityPath(configuration.id)
-                let failure = await self.startFailures[configuration.id].map { ": \($0)" } ?? ""
+                let failure = await self.failedNetworks[configuration.id].map { ": \($0.error)" } ?? ""
                 let reason = try await self.store.retrieve(configuration.id) == nil ? "its record could not be read" : "it is not running\(failure)"
                 throw ContainerizationError(
                     .exists,
                     message: "network \(configuration.id) exists on disk at \(path) but \(reason)"
                 )
+            }
+
+            if let other = await self.failedNetwork(
+                overlapping: configuration.ipv4Subnet, configuration.ipv6Subnet, except: configuration.id)
+            {
+                throw ContainerizationError(
+                    .exists,
+                    message: "the subnet of network \(configuration.id) overlaps that of network \(other), which failed to start")
             }
 
             do {
@@ -288,7 +304,7 @@ public actor NetworksService {
                 )
 
                 let entry = NetworkEntry(configuration: finalConfiguration, status: networkStatus, client: client)
-                await self.setServiceState(key: finalConfiguration.id, value: entry)
+                try await self.addStarted(entry)
 
                 // Persist the configuration data.
                 try await self.store.create(finalConfiguration)
@@ -379,12 +395,12 @@ public actor NetworksService {
         )
 
         try await stateLock.withLock { _ in
-            guard let serviceState = await self.serviceStates[id] else {
+            guard let configuration = await self.configuration(of: id) else {
                 throw ContainerizationError(.notFound, message: "no network for id \(id)")
             }
 
             // basic sanity checks on network itself
-            if serviceState.configuration.labels.isBuiltin {
+            if configuration.labels.isBuiltin {
                 throw ContainerizationError(.invalidArgument, message: "cannot delete builtin network: \(id)")
             }
 
@@ -411,7 +427,7 @@ public actor NetworksService {
 
                 // start network deletion, this is the last place we'll want to throw
                 do {
-                    try await self.deregisterService(configuration: serviceState.configuration)
+                    try await self.deregisterService(configuration: configuration)
                 } catch {
                     self.log.error(
                         "failed to deregister network service",
@@ -468,14 +484,112 @@ public actor NetworksService {
         return match?.attachment
     }
 
-    public func plugin(for id: String) throws -> String {
+    /// The plugin of a network that a container is about to join. Starts the network if that failed before.
+    ///
+    /// Doesn't take `stateLock`: the caller may hold the lock of the containers, which a network's deletion waits for.
+    public func plugin(for id: String) async throws -> String {
+        if failedNetworks[id] != nil {
+            try await startFailed(id).value
+        }
         guard let serviceState = serviceStates[id] else {
-            if let failure = startFailures[id] {
-                throw ContainerizationError(.invalidState, message: "network \(id) is not running: \(failure)")
-            }
             throw ContainerizationError(.notFound, message: "no network for id \(id)")
         }
         return serviceState.configuration.plugin
+    }
+
+    /// The task that starts a failed network again. Callers at the same time share it.
+    private func startFailed(_ id: String) -> Task<Void, any Error> {
+        if let task = starts[id] {
+            return task
+        }
+        let task = Task {
+            defer { starts[id] = nil }
+            try await restart(id)
+        }
+        starts[id] = task
+        return task
+    }
+
+    private func restart(_ id: String) async throws {
+        guard !busyNetworks.contains(id) else {
+            throw ContainerizationError(.invalidState, message: "network \(id) has a pending operation")
+        }
+        guard let configuration = failedNetworks[id]?.configuration else {
+            // Deleted meanwhile.
+            return
+        }
+        busyNetworks.insert(id)
+        defer { busyNetworks.remove(id) }
+        do {
+            // The helper of the last attempt may have taken too long to exit.
+            try? await deregisterService(configuration: configuration)
+            let entry = try await start(configuration, timeout: Self.helperReadyTimeout)
+            do {
+                try addStarted(entry)
+            } catch {
+                try? await deregisterService(configuration: configuration)
+                throw error
+            }
+        } catch {
+            failedNetworks[id]?.error = error
+            throw ContainerizationError(.invalidState, message: "network \(id) is not running: \(error)")
+        }
+    }
+
+    /// Checks and adds in one step, as networks can be started at the same time.
+    private func addStarted(_ entry: NetworkEntry) throws {
+        try checkSubnets(entry.status, of: entry.configuration)
+        setServiceState(key: entry.configuration.id, value: entry)
+    }
+
+    /// Checks that a network that was just started doesn't have the subnet of another, running or not.
+    private func checkSubnets(_ status: NetworkStatus, of configuration: NetworkConfiguration) throws {
+        // `registerService` checked this, but another network may have been started at the same time.
+        let running = serviceStates.first { id, entry in
+            guard id != configuration.id else {
+                return false
+            }
+            if let subnet = configuration.ipv4Subnet, subnet.overlaps(entry.status.ipv4Subnet) {
+                return true
+            }
+            if let subnet = configuration.ipv6Subnet, let other = entry.status.ipv6Subnet, subnet.overlaps(other) {
+                return true
+            }
+            return false
+        }
+        if let running {
+            throw ContainerizationError(.exists, message: "the subnet of network \(configuration.id) overlaps that of network \(running.key)")
+        }
+        // Failed networks that were created with overlapping subnets must not block each other.
+        let ipv4Subnet = configuration.ipv4Subnet == nil ? status.ipv4Subnet : nil
+        let ipv6Subnet = configuration.ipv6Subnet == nil ? status.ipv6Subnet : nil
+        if let other = failedNetwork(overlapping: ipv4Subnet, ipv6Subnet, except: configuration.id) {
+            let subnets = [ipv4Subnet?.description, ipv6Subnet?.description].compactMap { $0 }.joined(separator: ", ")
+            throw ContainerizationError(
+                .exists,
+                message: "network \(configuration.id) got \(subnets), which overlaps the subnet of network \(other), which failed to start: "
+                    + "start a container on \(other) or delete it, then try again")
+        }
+    }
+
+    /// A network that failed to start keeps the subnets it was created with.
+    private func failedNetwork(overlapping ipv4Subnet: CIDRv4?, _ ipv6Subnet: CIDRv6?, except id: String) -> String? {
+        failedNetworks.first { other, failed in
+            guard other != id else {
+                return false
+            }
+            if let ipv4Subnet, let taken = failed.configuration.ipv4Subnet, taken.overlaps(ipv4Subnet) {
+                return true
+            }
+            if let ipv6Subnet, let taken = failed.configuration.ipv6Subnet, taken.overlaps(ipv6Subnet) {
+                return true
+            }
+            return false
+        }?.key
+    }
+
+    private func configuration(of id: String) -> NetworkConfiguration? {
+        serviceStates[id]?.configuration ?? failedNetworks[id]?.configuration
     }
 
     private static func getClient(configuration: NetworkConfiguration) throws -> ContainerNetworkClient.NetworkClient {
@@ -505,17 +619,7 @@ public actor NetworksService {
         }
 
         if let ipv4Subnet = configuration.ipv4Subnet {
-            var existingCidrs: [CIDRv4] = []
-            for serviceState in serviceStates.values {
-                existingCidrs.append(serviceState.status.ipv4Subnet)
-            }
-            let overlap = existingCidrs.first {
-                $0.contains(ipv4Subnet.lower)
-                    || $0.contains(ipv4Subnet.upper)
-                    || ipv4Subnet.contains($0.lower)
-                    || ipv4Subnet.contains($0.upper)
-            }
-            if let overlap {
+            if let overlap = serviceStates.values.map(\.status.ipv4Subnet).first(where: { $0.overlaps(ipv4Subnet) }) {
                 throw ContainerizationError(.exists, message: "IPv4 subnet \(ipv4Subnet) overlaps an existing network with subnet \(overlap)")
             }
 
@@ -523,19 +627,7 @@ public actor NetworksService {
         }
 
         if let ipv6Subnet = configuration.ipv6Subnet {
-            var existingCidrs: [CIDRv6] = []
-            for serviceState in serviceStates.values {
-                if let otherIPv6Subnet = serviceState.status.ipv6Subnet {
-                    existingCidrs.append(otherIPv6Subnet)
-                }
-            }
-            let overlap = existingCidrs.first {
-                $0.contains(ipv6Subnet.lower)
-                    || $0.contains(ipv6Subnet.upper)
-                    || ipv6Subnet.contains($0.lower)
-                    || ipv6Subnet.contains($0.upper)
-            }
-            if let overlap {
+            if let overlap = serviceStates.values.compactMap(\.status.ipv6Subnet).first(where: { $0.overlaps(ipv6Subnet) }) {
                 throw ContainerizationError(.exists, message: "IPv6 subnet \(ipv6Subnet) overlaps an existing network with subnet \(overlap)")
             }
 
@@ -572,9 +664,23 @@ public actor NetworksService {
 extension NetworksService {
     private func removeServiceState(key: String) {
         self.serviceStates.removeValue(forKey: key)
+        self.failedNetworks[key] = nil
     }
 
     private func setServiceState(key: String, value: NetworkEntry) {
         self.serviceStates[key] = value
+        self.failedNetworks[key] = nil
+    }
+}
+
+extension CIDRv4 {
+    fileprivate func overlaps(_ other: CIDRv4) -> Bool {
+        contains(other.lower) || other.contains(lower)
+    }
+}
+
+extension CIDRv6 {
+    fileprivate func overlaps(_ other: CIDRv6) -> Bool {
+        contains(other.lower) || other.contains(lower)
     }
 }

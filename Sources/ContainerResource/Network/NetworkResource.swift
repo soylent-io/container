@@ -24,14 +24,20 @@ import Foundation
 /// split used by Kubernetes and Docker. `configuration` is persisted; `status` reflects
 /// what the network plugin reports at runtime.
 ///
-/// JSON encoding produces three top-level keys: `id`, `configuration` (the persistent
-/// config), and `status` (runtime address properties assigned by the network plugin).
+/// JSON encoding produces the top-level keys `id`, `configuration` (the persistent
+/// config), `status` (runtime address properties assigned by the network plugin), and,
+/// only for a network that failed to start, `startError`. Its `status` is a placeholder.
 public struct NetworkResource: ManagedResource {
     /// The network's configuration — its persistent, intrinsic properties.
     public let configuration: NetworkConfiguration
 
     /// The network's runtime status — the addresses assigned by the network plugin.
+    ///
+    /// While the network isn't running: the configured subnets, or `0.0.0.0/32` if none was configured.
     public let status: NetworkStatus
+
+    /// Why the network isn't running, or `nil` if it is.
+    public let startError: String?
 
     // MARK: ManagedResource
 
@@ -69,7 +75,23 @@ public struct NetworkResource: ManagedResource {
     public init(configuration: NetworkConfiguration, status: NetworkStatus) {
         self.configuration = configuration
         self.status = status
+        self.startError = nil
     }
+
+    /// Creates a resource for a network that failed to start.
+    public init(configuration: NetworkConfiguration, startError: String) {
+        self.configuration = configuration
+        let subnet = configuration.ipv4Subnet
+        // Clients of earlier versions require a status.
+        self.status = NetworkStatus(
+            ipv4Subnet: subnet ?? Self.unknownSubnet,
+            ipv4Gateway: subnet?.gateway ?? Self.unknownSubnet.lower,
+            ipv6Subnet: configuration.ipv6Subnet
+        )
+        self.startError = startError
+    }
+
+    private static let unknownSubnet = try! CIDRv4("0.0.0.0/32")
 }
 
 // MARK: - Codable
@@ -79,6 +101,7 @@ extension NetworkResource {
         case id
         case configuration
         case status
+        case startError
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -86,11 +109,13 @@ extension NetworkResource {
         try container.encode(id, forKey: .id)
         try container.encode(configuration, forKey: .configuration)
         try container.encode(status, forKey: .status)
+        try container.encodeIfPresent(startError, forKey: .startError)
     }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         configuration = try container.decode(NetworkConfiguration.self, forKey: .configuration)
         status = try container.decode(NetworkStatus.self, forKey: .status)
+        startError = try container.decodeIfPresent(String.self, forKey: .startError)
     }
 }

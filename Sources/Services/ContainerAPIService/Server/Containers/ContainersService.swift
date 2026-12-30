@@ -402,6 +402,11 @@ public actor ContainersService {
             )
         }
 
+        // Starts networks that aren't running. That can take a while, so not under the lock.
+        for network in self.containers[id]?.snapshot.configuration.networks ?? [] {
+            _ = try await self.networksService?.plugin(for: network.network)
+        }
+
         try await self.lock.withLock(logMetadata: ["acquirer": "\(#function)", "id": "\(id)"]) { context in
             var state = try await self.getContainerState(id: id, context: context)
 

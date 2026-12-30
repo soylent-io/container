@@ -22,7 +22,10 @@ extension NetworkResource: ListDisplayable {
     }
 
     public var tableRow: [String] {
-        [id, status.ipv4Subnet.description]
+        if startError == nil {
+            return [id, status.ipv4Subnet.description]
+        }
+        return [id, configuration.ipv4Subnet.map { "\($0) (not running)" } ?? "(not running)"]
     }
 
     public var quietValue: String {
