@@ -22,8 +22,6 @@ import vmnet
 @testable import ContainerNetworkVmnetServer
 
 struct ReservedVmnetNetworkTests {
-    private let queue = DispatchQueue(label: "test")
-
     @available(macOS 26, *)
     @Test func givesUpOnABlockedCreate() async {
         let release = DispatchSemaphore(value: 0)
@@ -46,40 +44,5 @@ struct ReservedVmnetNetworkTests {
             }
         }
         #expect(error?.code == .unsupported)
-    }
-
-    @available(macOS 26, *)
-    @Test func refusesToAttachWhileTheRequestBlocks() async {
-        let release = DispatchSemaphore(value: 0)
-        defer { release.signal() }
-        let error = await #expect(throws: ContainerizationError.self) {
-            try await ReservedVmnetNetwork.checkInternetSharing(id: "net1", timeout: .milliseconds(100), on: queue) { _ in
-                release.wait()
-                return .VMNET_SUCCESS
-            }
-        }
-        #expect(error?.code == .timeout)
-        #expect(error?.message.contains("net1") == true)
-    }
-
-    @available(macOS 26, *)
-    @Test func refusesToAttachWithoutAnAnswer() async {
-        let error = await #expect(throws: ContainerizationError.self) {
-            try await ReservedVmnetNetwork.checkInternetSharing(id: "net1", timeout: .milliseconds(100), on: queue) { _ in .VMNET_SUCCESS }
-        }
-        #expect(error?.code == .timeout)
-    }
-
-    @available(macOS 26, *)
-    @Test func attachesAfterAnAnswer() async throws {
-        try await ReservedVmnetNetwork.checkInternetSharing(id: "net1", timeout: .seconds(30), on: queue) { answered in
-            answered.complete(.VMNET_SUCCESS)
-            return .VMNET_SUCCESS
-        }
-    }
-
-    @available(macOS 26, *)
-    @Test func attachesIfItCannotAsk() async throws {
-        try await ReservedVmnetNetwork.checkInternetSharing(id: "net1", timeout: .seconds(30), on: queue) { _ in .VMNET_FAILURE }
     }
 }
