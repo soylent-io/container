@@ -125,6 +125,7 @@ extension NetworkVmnetHelper {
                                 }
                                 return try await harness.allocate(message, session)
                             },
+                            NetworkRoutes.rename.rawValue: XPCServer.route(harness.rename),
                             NetworkRoutes.lookup.rawValue: XPCServer.route(harness.lookup),
                         ],
                         log: log
@@ -150,6 +151,7 @@ extension NetworkVmnetHelper {
                         routes: [
                             NetworkRoutes.status.rawValue: refuse,
                             NetworkRoutes.allocate.rawValue: refuse,
+                            NetworkRoutes.rename.rawValue: refuse,
                             NetworkRoutes.lookup.rawValue: refuse,
                         ],
                         log: log

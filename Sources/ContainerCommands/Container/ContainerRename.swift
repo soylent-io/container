@@ -24,7 +24,7 @@ extension Application {
 
         public static let configuration = CommandConfiguration(
             commandName: "rename",
-            abstract: "Rename a stopped container")
+            abstract: "Rename a container")
 
         @OptionGroup
         public var logOptions: Flags.Logging

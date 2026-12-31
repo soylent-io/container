@@ -39,11 +39,41 @@ struct TestCLIRename {
             try f.doStart(newName)
             try await f.waitForContainerRunning(newName)
             #expect(try f.getContainerId(newName) == newName)
+        }
+    }
 
-            let running = try f.run(["rename", newName, name])
-            #expect(running.status != 0, "renaming a running container should fail")
-            #expect(running.error.contains("must be stopped"), "stderr: \(running.error)")
+    @Test func testRenameRunningContainer() async throws {
+        try await ContainerFixture.with { f in
+            let image = WarmupImage.alpine320.rawValue
+            let name = "\(f.testID)-c"
+            let newName = "\(f.testID)-r"
+            f.addCleanup {
+                for name in [name, newName] {
+                    try? f.doRemoveIfExists(name, force: true, ignoreFailure: true)
+                }
+            }
+            try await f.doLongRun(name: name, image: image, autoRemove: false)
+            try await f.waitForContainerRunning(name)
+            let address = try f.inspectContainer(name).networks.first?.ipv4Address
+            let bootID = try f.doExec(name, cmd: ["cat", "/proc/sys/kernel/random/boot_id"])
+
+            try f.run(["rename", name, newName]).check()
+
             #expect(try f.getContainerStatus(newName) == "running")
+            #expect(try f.run(["inspect", name]).status != 0, "old name should be gone")
+            #expect(try f.inspectContainer(newName).networks.first?.ipv4Address == address)
+            #expect(try f.doExec(newName, cmd: ["cat", "/proc/sys/kernel/random/boot_id"]) == bootID)
+            try f.run(["logs", newName]).check()
+
+            // The old name is free, also to run.
+            try await f.doLongRun(name: name, image: image, autoRemove: false)
+            try await f.waitForContainerRunning(name)
+            #expect(try f.doExec(name, cmd: ["cat", "/proc/sys/kernel/random/boot_id"]) != bootID)
+
+            try f.doStop(newName)
+            #expect(try f.getContainerStatus(name) == "running")
+            try f.doStart(newName)
+            try await f.waitForContainerRunning(newName)
         }
     }
 
@@ -86,9 +116,13 @@ struct TestCLIRename {
             try f.doStart(newGuest)
             try await f.waitForContainerRunning(newGuest)
 
-            let running = try f.run(["rename", newGuest, guest])
-            #expect(running.status != 0, "renaming a running guest should fail")
-            #expect(running.error.contains("must be stopped"), "stderr: \(running.error)")
+            // Also while they run.
+            try f.run(["rename", newPod, pod]).check()
+            try f.run(["rename", newGuest, guest]).check()
+            for name in [pod, guest] {
+                #expect(try f.getContainerStatus(name) == "running")
+                _ = try f.doExec(name, cmd: ["true"])
+            }
         }
     }
 }

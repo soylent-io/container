@@ -91,15 +91,7 @@ public actor DefaultNetworkService: NetworkService {
         try await network.checkAttachable()
 
         let macAddress = macAddress ?? MACAddress((UInt64.random(in: 0...UInt64.max) & 0x0cff_ffff_ffff) | 0xf200_0000_0000)
-        // The aliases come over XPC, so check them against the same rules as the API server does,
-        // instead of trusting that the caller did.
-        let rules: [DNSMatchRule]
-        do {
-            let name = try? DNSName(AttachmentOptions.canonicalHostname(hostname))
-            rules = try AliasPolicy.validate(aliases: aliases, hostname: name, network: network.id)
-        } catch {
-            throw ContainerizationError(.invalidArgument, message: "invalid aliases for \(hostname): \(error)")
-        }
+        let rules = try matchRules(aliases: aliases, hostname: hostname)
         let v6 = try Self.ipv6Address(requested: ipv6Address, macAddress: macAddress, subnet: status.ipv6Subnet)
         let canonicalHostname = AttachmentOptions.canonicalHostname(hostname)
         if reservedHostnames.contains(canonicalHostname), ipv4Address != nil || ipv6Address != nil {
@@ -141,6 +133,44 @@ public actor DefaultNetworkService: NetworkService {
         }
 
         return (attachment: attachment, additionalData: additionalData)
+    }
+
+    /// The aliases come over XPC, so check them against the same rules as the API server does,
+    /// instead of trusting that the caller did.
+    private func matchRules(aliases: [String], hostname: String) throws -> [DNSMatchRule] {
+        do {
+            let name = try? DNSName(AttachmentOptions.canonicalHostname(hostname))
+            return try AliasPolicy.validate(aliases: aliases, hostname: name, network: network.id)
+        } catch {
+            throw ContainerizationError(.invalidArgument, message: "invalid aliases for \(hostname): \(error)")
+        }
+    }
+
+    @Sendable
+    public func rename(ipv4Address: IPv4Address, hostname: String, aliases: [String]) async throws {
+        log.debug("enter", metadata: ["func": "\(#function)"])
+        defer { log.debug("exit", metadata: ["func": "\(#function)"]) }
+
+        let index = ipv4Address.value
+        let previous = try await allocator.rename(index: index, to: hostname, aliases: matchRules(aliases: aliases, hostname: hostname))
+        var isAllocated = reservedHostnames.remove(previous) != nil
+        if isAllocated {
+            reservedHostnames.insert(AttachmentOptions.canonicalHostname(hostname))
+        }
+        for (session, allocations) in allocationsBySession {
+            // The index alone may be left from an allocation whose address was given to another host.
+            for (offset, allocation) in allocations.enumerated()
+            where allocation.index == index && AttachmentOptions.canonicalHostname(allocation.hostname) == previous {
+                allocationsBySession[session]?[offset].hostname = hostname
+                isAllocated = true
+            }
+        }
+        guard isAllocated else {
+            // Its session was released meanwhile, by the previous hostname.
+            try await allocator.deallocate(hostname: hostname)
+            throw ContainerizationError(.notFound, message: "no attachment has the address \(ipv4Address)")
+        }
+        log.info("renamed attachment", metadata: ["ipv4Address": "\(ipv4Address)", "from": "\(previous)", "to": "\(hostname)"])
     }
 
     private func releaseSession(_ session: XPCServerSession) async {

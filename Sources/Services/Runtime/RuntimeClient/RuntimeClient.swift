@@ -92,14 +92,18 @@ public struct RuntimeClient: Sendable {
 
 // Runtime Methods
 extension RuntimeClient {
-    /// Bootstrap the container. `stdio` is closed only if the request succeeds;
+    /// Bootstrap the container of the bundle at `root`. The runtime knows it by the ID of this client, which
+    /// may differ from the one in the bundle. `stdio` is closed only if the request succeeds;
     /// see `XPCClient.send(_:handingOff:)`.
     public func bootstrap(
+        root: URL,
         stdio: [FileHandle?],
         networkBootstrapInfos: [NetworkBootstrapInfo],
         dynamicEnv: [String: String] = [:]
     ) async throws {
         let request = XPCMessage(route: RuntimeRoutes.bootstrap.rawValue)
+        request.set(key: RuntimeKeys.id.rawValue, value: self.id)
+        request.set(key: RuntimeKeys.root.rawValue, value: root.path(percentEncoded: false))
 
         for (i, h) in stdio.enumerated() {
             let key: RuntimeKeys = try {

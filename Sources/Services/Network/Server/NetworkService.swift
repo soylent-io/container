@@ -17,6 +17,7 @@
 import ContainerNetworkClient
 import ContainerResource
 import ContainerXPC
+import ContainerizationError
 import ContainerizationExtras
 
 /// A network service
@@ -41,10 +42,21 @@ public protocol NetworkService: Sendable {
         session: XPCServerSession
     ) async throws -> (attachment: Attachment, additionalData: XPCMessage?)
 
+    /// Give the attachment that has `ipv4Address` a new hostname and aliases, in place of those it has.
+    ///
+    /// - Throws: `.notFound` if no attachment has the address, and `.exists` if another has one of the names.
+    func rename(ipv4Address: IPv4Address, hostname: String, aliases: [String]) async throws
+
     /// Look up a name on the network.
     ///
     /// The name can be the hostname of an attachment, an alias of it, or a name below a subtree alias.
     /// Returns the attachment that the name resolves to and how the name matched, or nil if the name
     /// does not resolve on this network.
     func lookup(name: String) async throws -> NetworkMatch?
+}
+
+extension NetworkService {
+    public func rename(ipv4Address: IPv4Address, hostname: String, aliases: [String]) async throws {
+        throw ContainerizationError(.unsupported, message: "the network can't rename attachments")
+    }
 }

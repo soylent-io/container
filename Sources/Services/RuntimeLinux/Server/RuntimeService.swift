@@ -39,7 +39,7 @@ import struct ContainerizationOCI.Process
 /// An XPC service that manages the lifecycle of a single VM-backed container.
 public actor RuntimeService {
     private let connection: xpc_connection_t
-    private let root: URL
+    private var root: URL
     private let interfaceStrategies: [NetworkInterfaceKey: InterfaceStrategy]
     private var container: ContainerInfo?
     /// The memory limit set by setMemory, while the container runs.
@@ -160,7 +160,9 @@ public actor RuntimeService {
     /// Start the VM and the guest agent process for a container.
     ///
     /// - Parameters:
-    ///   - message: An XPC message with no parameters.
+    ///   - message: An XPC message with the following parameters:
+    ///     - id: The ID of the container in this service.
+    ///     - root: The path of its bundle.
     ///
     /// - Returns: An XPC message with no parameters.
     @Sendable
@@ -168,8 +170,13 @@ public actor RuntimeService {
         self.log.debug("enter", metadata: ["func": "\(#function)"])
         defer { self.log.debug("exit", metadata: ["func": "\(#function)"]) }
 
+        if let root = message.string(key: RuntimeKeys.root.rawValue) {
+            self.root = URL(fileURLWithPath: root)
+        }
+        let root = self.root
+
         // Create the bundle if it doesn't exist yet
-        if !self.bundleExists(at: self.root) {
+        if !self.bundleExists(at: root) {
             try self.createBundle()
         }
 
@@ -181,8 +188,7 @@ public actor RuntimeService {
                 }
                 // The containers sharing its network stopped, and the VM with them, since the API
                 // server chose to start it in their VM: start it in a new one.
-                let id = try ContainerResource.Bundle(path: self.root).configuration.id
-                await self.startNewRun(id: id)
+                await self.startNewRun(id: try message.id())
                 await self.setState(.created)
             }
             guard await self.state == .created else {
@@ -194,10 +200,12 @@ public actor RuntimeService {
 
             let dynamicEnv = try message.dynamicEnv()
 
-            let bundle = ContainerResource.Bundle(path: self.root)
+            let bundle = ContainerResource.Bundle(path: root)
             try bundle.createLogFile()
 
             var config = try bundle.configuration
+            let hostname = Self.hostname(for: config)
+            config.id = try message.id()
 
             if let host = self.host {
                 try await self.bootstrapGuest(host: host, bundle: bundle, config: config, dynamicEnv: dynamicEnv, message: message)
@@ -319,7 +327,6 @@ public actor RuntimeService {
             )
             let containerConfig = config
             let podInterfaces = interfaces
-            let hostname = Self.hostname(for: config)
             // NOTE: We can support a user providing new entries eventually, but for now craft
             // a default /etc/hosts.
             var hostsEntries = [Hosts.Entry.localHostIPV4()]
@@ -1807,6 +1814,7 @@ public actor RuntimeService {
         let bundle = ContainerResource.Bundle(path: self.root)
         try bundle.createLogFile()
         var config = try bundle.configuration
+        config.id = try message.id()
         // The nameservers bootstrap picked from the network the VM still has.
         config.dns = previous.config.dns
 

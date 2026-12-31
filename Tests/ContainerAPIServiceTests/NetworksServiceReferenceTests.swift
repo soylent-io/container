@@ -59,13 +59,13 @@ struct NetworksServiceReferenceTests {
         let retired = try Self.snapshot(id: "gone", configured: ["net"], attached: [])
         let snapshots = ContainersService.snapshots(
             of: ["guest": .init(snapshot: running)],
-            retired: ["gone": .init(configuration: retired.configuration, bundle: URL(fileURLWithPath: "/gone"))])
+            retired: ["gone": .init(configuration: retired.configuration, bundle: URL(fileURLWithPath: "/gone"), runtimeID: "gone")])
         #expect(Set(snapshots.map(\.id)) == ["guest", "gone"])
         // A guest that hasn't started yet has no attachments; its retired pod still holds the network.
         let starting = try Self.snapshot(id: "guest", configured: [], attached: [], pod: "gone")
         let withStarting = ContainersService.snapshots(
             of: ["guest": .init(snapshot: starting)],
-            retired: ["gone": .init(configuration: retired.configuration, bundle: URL(fileURLWithPath: "/gone"))])
+            retired: ["gone": .init(configuration: retired.configuration, bundle: URL(fileURLWithPath: "/gone"), runtimeID: "gone")])
         #expect(NetworksService.containers(referringTo: "net", in: withStarting) == ["gone"])
     }
 }

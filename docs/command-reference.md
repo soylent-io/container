@@ -570,7 +570,11 @@ No options.
 
 ### `container rename`
 
-Renames a stopped container. A default hostname derived from the old ID, and the aliases below it, follow the new ID. Containers sharing its network (`--network container:<id>`) follow it too; they must be stopped.
+Renames a container, which may be running or paused; one that is just starting can't be renamed yet. The old name is free as soon as the command returns.
+
+A default hostname derived from the old ID, and the aliases below it, follow the new ID: other containers resolve the new name and no longer the old one. Containers sharing its network (`--network container:<id>`) follow it too.
+
+A running container isn't interrupted. Its processes, addresses, published ports and logs stay as they are. Inside it, the hostname and `/etc/hosts` keep the old name until it is started again.
 
 **Usage**
 

@@ -153,8 +153,8 @@ public struct ContainerClient: Sendable {
             request.set(key: .dynamicEnv, value: dynamicEnv)
 
             request.set(key: .id, value: id)
-            try await xpcClient.send(request, handingOff: stdio)
-            return ClientProcessImpl(containerId: id, xpcClient: xpcClient)
+            let reply = try await xpcClient.send(request, handingOff: stdio)
+            return ClientProcessImpl(containerId: id, instance: reply.string(key: .containerInstance), xpcClient: xpcClient)
         } catch {
             throw ContainerizationError(wrapping: error, message: "failed to bootstrap container")
         }
@@ -244,7 +244,7 @@ public struct ContainerClient: Sendable {
         }
     }
 
-    /// Rename a stopped container.
+    /// Rename a container, which may be running or paused, but not starting.
     ///
     /// Errors keep the server's code, such as `.notFound`, `.exists` or `.invalidState`.
     public func rename(id: String, newId: String) async throws {
@@ -312,8 +312,9 @@ public struct ContainerClient: Sendable {
                 }
             }
 
-            try await xpcClient.send(request, handingOff: stdio)
-            return ClientProcessImpl(containerId: containerId, processId: processId, xpcClient: xpcClient)
+            let reply = try await xpcClient.send(request, handingOff: stdio)
+            return ClientProcessImpl(
+                containerId: containerId, processId: processId, instance: reply.string(key: .containerInstance), xpcClient: xpcClient)
         } catch {
             throw ContainerizationError(
                 .internalError,

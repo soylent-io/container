@@ -59,6 +59,23 @@ actor FakeRuntime {
     private var held: [Step: [CheckedContinuation<Void, Never>]] = [:]
     private var failing: [Step: ContainerizationError.Code] = [:]
 
+    /// The network attachments of VMs, by the container they belong to.
+    private var attachments: [String: [ContainerResource.Attachment]] = [:]
+    /// The signals sent: container `0`, process `1`.
+    private(set) var signals: [[String]] = []
+
+    /// Attaches the VM of container `id` to a network, as its runtime reports it from then on.
+    func attach(_ id: String, _ attachments: ContainerResource.Attachment...) {
+        self.attachments[id] = attachments
+    }
+
+    private func kill(_ run: Run, processID: String) {
+        signals.append([run.id, processID])
+        if processID == run.id {
+            exit(run)
+        }
+    }
+
     /// Makes `step` wait for `release`.
     func hold(_ step: Step) {
         held[step] = []
@@ -166,7 +183,7 @@ actor FakeRuntime {
         exit(run)
     }
 
-    private func snapshot(_ run: Run) async throws -> SandboxSnapshot {
+    private func snapshot(_ run: Run, helper: String) async throws -> SandboxSnapshot {
         try await self.run(.state(run.id))
         guard running.contains(run) else {
             return SandboxSnapshot(status: .stopped, networks: [], containers: [])
@@ -174,7 +191,7 @@ actor FakeRuntime {
         let status = statuses[run.id] ?? .running
         let container = ContainerSnapshot(
             configuration: ContainersServiceFixture.configuration(id: run.id), status: status, networks: [], startedDate: Self.startedDate)
-        return SandboxSnapshot(status: status, networks: [], containers: [container])
+        return SandboxSnapshot(status: status, networks: attachments[helper] ?? [], containers: [container])
     }
 
     private func requireHelper(_ id: String) throws {
@@ -206,13 +223,13 @@ actor FakeRuntime {
                 try await self.stop(run)
                 return empty
             },
-            .kill: { _ in
-                await self.exit(run)
+            .kill: { request in
+                await self.kill(run, processID: try request.id())
                 return empty
             },
             .shutdown: { _ in empty },
             .state: { _ in
-                let snapshot = try JSONEncoder().encode(await self.snapshot(run))
+                let snapshot = try JSONEncoder().encode(await self.snapshot(run, helper: helper))
                 return { $0.set(key: RuntimeKeys.snapshot.rawValue, value: snapshot) }
             },
             .wait: { _ in
@@ -245,7 +262,7 @@ actor FakeRuntime {
 
     nonisolated var runtimeHelpers: RuntimeHelpers {
         RuntimeHelpers(
-            register: { _, configuration, _ in try await self.register(configuration.id) },
+            register: { _, id, _ in try await self.register(id) },
             deregister: { label in try await self.deregister(label) },
             connect: { id, runtime, guest in try await self.connect(id, runtime: runtime, helper: guest?.pod ?? id) }
         )

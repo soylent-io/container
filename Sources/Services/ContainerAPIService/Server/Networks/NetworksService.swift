@@ -520,6 +520,38 @@ public actor NetworksService {
         return serviceState.configuration.plugin
     }
 
+    /// Gives the attachment of a running container the hostname and aliases of `options`. Does nothing if the
+    /// network doesn't know the attachment: it gets the names when the network or the container starts again.
+    func rename(_ attachment: Attachment, to options: AttachmentOptions) async throws {
+        let id = attachment.network
+        guard restores[id] == nil else {
+            throw ContainerizationError(.invalidState, message: "network \(id) is being started again, try again")
+        }
+        guard let entry = serviceStates[id], !entry.isLost else {
+            return
+        }
+        do {
+            // The names may be those of a container deleted just before, whose helper's session is still being closed.
+            try await Self.retryingExists {
+                try await entry.client.rename(ipv4Address: attachment.ipv4Address.address, hostname: options.hostname, aliases: options.aliases)
+            }
+        } catch let error as ContainerizationError where error.code == .notFound {
+            log.warning("no attachment to rename", metadata: ["network": "\(id)", "hostname": "\(options.hostname)", "error": "\(error)"])
+        }
+    }
+
+    /// Runs `body` again while it fails because something exists, for up to 2 seconds.
+    static func retryingExists(_ body: () async throws -> Void) async throws {
+        let deadline = ContinuousClock.now + .seconds(2)
+        while true {
+            do {
+                return try await body()
+            } catch let error as ContainerizationError where error.code == .exists && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(50))
+            }
+        }
+    }
+
     /// Starts the helpers of vmnet networks again if InternetSharing was restarted since, which happens when it
     /// crashes. The new one doesn't know the networks, and a helper's process can't create another.
     ///

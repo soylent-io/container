@@ -31,6 +31,8 @@ public enum RuntimeKeys: String {
     case runtimeServiceEndpoint
     /// The bundle root of a container added to another container's pod.
     case guestRoot
+    /// The bundle root of the container to bootstrap: a rename moves it.
+    case root
     /// A memory size in bytes.
     case memoryInBytes
 

@@ -22,20 +22,20 @@ import Foundation
 
 /// How `ContainersService` starts, reaches and stops the runtime helpers that run VMs. Tests replace it.
 struct RuntimeHelpers: Sendable {
-    /// Registers the helper of a container with its bundle at `path`.
-    var register: @Sendable (_ plugin: Plugin, _ configuration: ContainerConfiguration, _ path: URL) async throws -> Void
+    /// Registers the helper of a container, under the runtime ID `id`, with its bundle at `path`.
+    var register: @Sendable (_ plugin: Plugin, _ id: String, _ path: URL) async throws -> Void
     /// Deregisters a helper by its full launchd label, and waits until launchd has removed it.
     var deregister: @Sendable (_ label: String) async throws -> Void
-    /// Connects to the helper of container `id`, or of `guest.pod`.
+    /// Connects to the container with the runtime ID `id`, in its own helper or in that of `guest.pod`.
     var connect: @Sendable (_ id: String, _ runtime: String, _ guest: (pod: String, root: URL)?) async throws -> RuntimeClient
 
     static func launchd(loader: PluginLoader, debug: Bool) -> RuntimeHelpers {
         RuntimeHelpers(
-            register: { plugin, configuration, path in
+            register: { plugin, id, path in
                 let args = [
                     "start",
                     "--root", path.path,
-                    "--uuid", configuration.id,
+                    "--uuid", id,
                     debug ? "--debug" : nil,
                 ].compactMap { $0 }
                 try await offloaded {
@@ -43,7 +43,7 @@ struct RuntimeHelpers: Sendable {
                         plugin: plugin,
                         pluginStateRoot: path,
                         args: args,
-                        instanceId: configuration.id
+                        instanceId: id
                     )
                 }
             },

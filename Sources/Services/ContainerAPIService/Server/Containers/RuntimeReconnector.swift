@@ -23,7 +23,7 @@ import ContainerizationOS
 import Foundation
 import Logging
 
-/// The helper of container `id`, running in launchd.
+/// The helper of the container with the runtime ID `id`, running in launchd.
 public struct RuntimeHelper: Sendable, Hashable {
     let runtime: String
     let id: String
@@ -31,7 +31,13 @@ public struct RuntimeHelper: Sendable, Hashable {
 
 /// Reconnects a restarted API server to the runtime helpers, which keep their VMs when it crashes.
 struct RuntimeReconnector: Sendable {
-    typealias Member = (configuration: ContainerConfiguration, bundle: URL)
+    struct Member: Sendable {
+        let configuration: ContainerConfiguration
+        let bundle: URL
+        /// What the bundle records as `ContainersService.ContainerState.runtimeID`.
+        let recordedRuntimeID: String?
+        var runtimeID: String { recordedRuntimeID ?? configuration.id }
+    }
     /// The containers that run, how others ended since the API server crashed, and those that may still run
     /// but can't be reached.
     typealias Outcome = (running: [String: ContainersService.ContainerState], exits: [String: ExitStatus], unreachable: Set<String>)
@@ -49,13 +55,18 @@ struct RuntimeReconnector: Sendable {
     /// - Parameters:
     ///   - containers: The known containers with their bundles.
     ///   - retired: Deleted containers whose VM may still run containers sharing their network.
-    func reconnect(to remaining: [RuntimeHelper], containers: [Member], retired: [ContainerConfiguration]) async -> Outcome {
-        let known = Set((containers.map(\.configuration) + retired).map { RuntimeHelper(runtime: $0.runtimeHandler, id: $0.id) })
-        let membersByPod = Dictionary(grouping: containers) { $0.configuration.networkContainer ?? $0.configuration.id }
+    func reconnect(to remaining: [RuntimeHelper], containers: [Member], retired: [Member]) async -> Outcome {
+        // A container whose ID is still the runtime ID of one that was renamed doesn't run: it would have recorded another.
+        let recorded = Set((containers + retired).compactMap(\.recordedRuntimeID))
+        func mayRun(_ member: Member) -> Bool { member.recordedRuntimeID != nil || !recorded.contains(member.runtimeID) }
+        let owners = (containers + retired).filter { $0.configuration.networkContainer == nil && mayRun($0) }
+        let pods = Dictionary(owners.map { (RuntimeHelper(runtime: $0.configuration.runtimeHandler, id: $0.runtimeID), $0.configuration.id) }) { first, _ in first }
+        let membersByPod = Dictionary(grouping: containers.filter(mayRun)) { $0.configuration.networkContainer ?? $0.configuration.id }
         return await withTaskGroup(of: Outcome.self) { group in
             for helper in remaining {
-                let members = known.contains(helper) ? membersByPod[helper.id] ?? [] : []
-                group.addTask { await self.reconnect(to: helper, members: members) }
+                let pod = pods[helper]
+                let members = pod.flatMap { membersByPod[$0] } ?? []
+                group.addTask { await self.reconnect(to: helper, pod: pod, members: members) }
             }
             return await group.reduce(into: ([:], [:], [])) { result, helper in
                 result.unreachable.formUnion(helper.unreachable)
@@ -65,17 +76,19 @@ struct RuntimeReconnector: Sendable {
         }
     }
 
-    private func reconnect(to helper: RuntimeHelper, members: [Member]) async -> Outcome {
+    /// `pod` is the ID of the container whose helper it is, if it's known.
+    private func reconnect(to helper: RuntimeHelper, pod: String?, members: [Member]) async -> Outcome {
         var running: [String: ContainersService.ContainerState] = [:]
         var stopped: [String: RuntimeClient] = [:]
         do {
             for (member, client, sandbox) in try await self.sandboxes(of: members, in: helper) {
+                let configuration = member.configuration
                 if sandbox.status == .stopped {
-                    stopped[member.id] = client
+                    stopped[configuration.id] = client
                 } else {
-                    var state = ContainersService.ContainerState(snapshot: .init(configuration: member, status: .stopped, networks: []))
+                    var state = ContainersService.ContainerState(snapshot: .init(configuration: configuration, status: .stopped, networks: []))
                     state.markActive(sandbox, client: client)
-                    running[member.id] = state
+                    running[configuration.id] = state
                 }
             }
         } catch {
@@ -84,8 +97,9 @@ struct RuntimeReconnector: Sendable {
         }
 
         var exits = await withTaskGroup(of: (String, ExitStatus?).self) { group in
-            for (id, client) in stopped {
-                group.addTask { (id, await self.exitStatus(of: id, client: client)) }
+            for member in members {
+                guard let client = stopped[member.configuration.id] else { continue }
+                group.addTask { (member.configuration.id, await self.exitStatus(of: member, client: client)) }
             }
             return await group.reduce(into: [:]) { $0[$1.0] = $1.1 }
         }
@@ -96,7 +110,7 @@ struct RuntimeReconnector: Sendable {
             } catch {
                 self.log.warning("failed to deregister service", metadata: ["id": "\(helper.id)", "error": "\(error)"])
                 // The pod may be a retired one, which is no member.
-                return ([:], exits, Set(members.map(\.configuration.id)).union([helper.id]))
+                return ([:], exits, Set(members.map(\.configuration.id)).union([pod].compactMap { $0 }))
             }
             return ([:], exits, [])
         }
@@ -112,7 +126,7 @@ struct RuntimeReconnector: Sendable {
                     guard let stoppedClient = await self.stop(member, client: client, in: helper) else {
                         return (id, false, nil)
                     }
-                    return (id, true, client == nil ? await self.exitStatus(of: id, client: stoppedClient) : nil)
+                    return (id, true, client == nil ? await self.exitStatus(of: member, client: stoppedClient) : nil)
                 }
             }
             for await (id, isStopped, status) in group {
@@ -132,21 +146,20 @@ struct RuntimeReconnector: Sendable {
     /// it doesn't report, as a runtime that can't run them, are left out.
     private func sandboxes(
         of members: [Member], in helper: RuntimeHelper
-    ) async throws -> [(ContainerConfiguration, RuntimeClient, SandboxSnapshot)] {
-        try await withThrowingTaskGroup(of: (ContainerConfiguration, RuntimeClient, SandboxSnapshot)?.self) { group in
+    ) async throws -> [(Member, RuntimeClient, SandboxSnapshot)] {
+        try await withThrowingTaskGroup(of: (Member, RuntimeClient, SandboxSnapshot)?.self) { group in
             for member in members {
-                let configuration = member.configuration
                 group.addTask {
                     do {
                         return try await self.withTimeout {
                             let client = try await self.connect(to: member, in: helper)
-                            return (configuration, client, try await client.state())
+                            return (member, client, try await client.state())
                         }
                     } catch {
-                        guard configuration.id != helper.id, !Task.isCancelled else { throw error }
+                        guard member.runtimeID != helper.id, !Task.isCancelled else { throw error }
                         self.log.warning(
                             "failed to reconnect to a container sharing the network of another",
-                            metadata: ["id": "\(configuration.id)", "helper": "\(helper.id)", "error": "\(error)"])
+                            metadata: ["id": "\(member.configuration.id)", "helper": "\(helper.id)", "error": "\(error)"])
                         return nil
                     }
                 }
@@ -159,21 +172,21 @@ struct RuntimeReconnector: Sendable {
         }
     }
 
-    /// How container `id`, which doesn't run, ended. Nil if its process never started, or it isn't known.
-    private func exitStatus(of id: String, client: RuntimeClient) async -> ExitStatus? {
+    /// How `member`, which doesn't run, ended. Nil if its process never started, or it isn't known.
+    private func exitStatus(of member: Member, client: RuntimeClient) async -> ExitStatus? {
         // A runtime that knows the status answers at once. One that is bootstrapped waits for the process
         // to start and end, and one that never was reports -1.
         do {
-            let status = try await Timeout.abandon(after: .seconds(5)) { try await client.wait(id) }
+            let status = try await Timeout.abandon(after: .seconds(5)) { try await client.wait(member.runtimeID) }
             return status.exitCode >= 0 ? status : nil
         } catch {
-            self.log.info("no exit status of a container that doesn't run", metadata: ["id": "\(id)", "error": "\(error)"])
+            self.log.info("no exit status of a container that doesn't run", metadata: ["id": "\(member.configuration.id)", "error": "\(error)"])
             return nil
         }
     }
 
     private func connect(to member: Member, in helper: RuntimeHelper) async throws -> RuntimeClient {
-        let id = member.configuration.id
+        let id = member.runtimeID
         return try await self.helpers.connect(id, helper.runtime, id == helper.id ? nil : (pod: helper.id, root: member.bundle))
     }
 

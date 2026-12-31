@@ -34,10 +34,18 @@ import SystemPackage
 
 public actor ContainersService {
     struct ContainerState {
+        /// Identifies the container also when it is renamed.
+        var instance = UUID()
         var snapshot: ContainerSnapshot
         var client: RuntimeClient? = nil
         /// Identifies the bootstrap that `client` comes from, to tell an exit of an earlier run.
         var run: UUID? = nil
+        /// What the runtime knows the container by while it runs, and its helper is registered as until its VM
+        /// stops: its ID when it was bootstrapped, or another if that was still in use. A rename doesn't
+        /// change it. The bundle records it, for a restarted API server: see `RuntimeRecord`.
+        var runtimeID: String? = nil
+        /// The network attachments of its VM, until that stops.
+        var attachments: [Attachment] = []
         /// Being deleted: it still holds its ID, names, networks and volumes, but isn't found any more.
         var isBeingRemoved = false
 
@@ -45,7 +53,10 @@ public actor ContainersService {
         /// until its init process starts.
         var isIdle: Bool { snapshot.status == .stopped && client == nil }
 
-        var statusDescription: String { snapshot.status == .stopped && !isIdle ? "starting" : "\(snapshot.status)" }
+        /// Bootstrapped, and its init process not started yet.
+        var isStarting: Bool { snapshot.status == .stopped && !isIdle }
+
+        var statusDescription: String { isStarting ? "starting" : "\(snapshot.status)" }
 
         /// Records that the container runs, as its runtime reports.
         mutating func markActive(_ sandbox: SandboxSnapshot, client: RuntimeClient) {
@@ -62,6 +73,11 @@ public actor ContainersService {
             snapshot.networks = []
             client = nil
             run = nil
+        }
+
+        /// What the runtime knows a process by: that of the init process is the ID of the container.
+        func runtimeProcessID(_ processID: String) -> String {
+            processID == snapshot.id ? runtimeID ?? processID : processID
         }
 
         func getClient() throws -> RuntimeClient {
@@ -104,18 +120,25 @@ public actor ContainersService {
     private var containers: [String: ContainerState]
     /// Deleted containers whose VM still runs containers sharing its network, by container ID.
     private var retiredPods: [String: RetiredPod] = [:]
-    /// Runs of an earlier API server, by container ID, and how they ended, for the clients that were waiting
+    /// Runs of an earlier API server, by container instance, and how they ended, for the clients that were waiting
     /// for them: they may wait again only after the container is stopped or removed. Until the ID is used again.
-    private var earlierRuns: [String: EarlierRun] = [:]
-    private enum EarlierRun {
-        case running
-        case ended(ExitStatus)
+    private var earlierRuns: [UUID: EarlierRun] = [:]
+    private struct EarlierRun {
+        /// The ID of the container.
+        var id: String
+        /// How it ended, or nil while it runs.
+        var status: ExitStatus?
     }
+    /// How many renames are under way.
+    private var renames = 0
     /// The directory under the container root holding retired bundles.
     static let retiredDirectory = ".retired"
 
     // FIXME: Find a better mechanism for services running on the APIServer to work with each other
     private var networkPlugin: @Sendable (String) async throws -> String? = { _ in nil }
+    private var renameAttachment: @Sendable (Attachment, AttachmentOptions) async throws -> Void = { _, _ in }
+    /// Running containers that were renamed, maybe not on their networks before the API server crashed.
+    private var unsyncedNames: Set<String> = []
 
     /// Reconnects to the containers that run in `remainingHelpers`: see `remainingRuntimeHelpers`.
     public init(
@@ -155,13 +178,18 @@ public actor ContainersService {
             reconnector: RuntimeReconnector(helpers: runtimeHelpers, timeout: reconnectTimeout, log: log), log: log)
         self.containers = state.containers
         self.retiredPods = state.retiredPods
-        self.earlierRuns = state.exits.mapValues { .ended($0) }
+        for (id, status) in state.exits {
+            guard let container = state.containers[id] else { continue }
+            self.earlierRuns[container.instance] = .init(id: id, status: status)
+        }
+        self.unsyncedNames = state.renamed
 
-        for (id, container) in state.containers {
+        for (id, var container) in state.containers {
             guard let client = container.client else { continue }
-            self.containers[id]?.run = try await self.registerRun(of: id)
-            self.earlierRuns[id] = .running
-            try await self.trackExit(of: id, client: client)
+            container.run = try await self.registerRun(of: container)
+            self.containers[id] = container
+            self.earlierRuns[container.instance] = .init(id: id)
+            try await self.trackExit(of: container, client: client)
         }
         for id in state.reapable {
             log.info("reap auto-remove container", metadata: ["id": "\(id)"])
@@ -173,11 +201,21 @@ public actor ContainersService {
 
     public func setNetworksService(_ service: NetworksService) async {
         self.setNetworkPluginLookup { [weak service] in try await service?.plugin(for: $0) }
+        await self.setAttachmentRename { [weak service] in try await service?.rename($0, to: $1) }
     }
 
     /// Sets how to find the plugin of a network by its ID.
     func setNetworkPluginLookup(_ lookup: @escaping @Sendable (String) async throws -> String?) {
         self.networkPlugin = lookup
+    }
+
+    /// Sets how to give an attachment other names on its network, and finishes that for renames that a crash
+    /// of the API server interrupted.
+    func setAttachmentRename(_ rename: @escaping @Sendable (Attachment, AttachmentOptions) async throws -> Void) async {
+        self.renameAttachment = rename
+        let states = self.unsyncedNames.compactMap { self.containers[$0] }
+        await self.applyNames(states.flatMap { zip($0.attachments, $0.snapshot.configuration.networks.map(\.options)) })
+        self.unsyncedNames = []
     }
 
     /// Runs `body` holding the lock of container `id`, of the container whose network it shares, if any, and
@@ -217,6 +255,31 @@ public actor ContainersService {
             self.containerLocks.release(ticket)
         }
         return try await body(ticket)
+    }
+
+    /// The ID that the container `instance` has now, or nil if it is gone.
+    private func id(of instance: UUID) -> String? {
+        self.containers.first { $0.value.instance == instance }?.key
+    }
+
+    /// Runs `body` with the ID of the container `instance`, holding its lock as `withContainerLock` does. A
+    /// rename may change the ID while this waits. Returns false if the container is gone.
+    @discardableResult
+    private func withContainerLock(
+        of instance: UUID,
+        isTeardown: Bool = false,
+        function: String = #function,
+        _ body: @Sendable @escaping (String, ContainerLocks.Ticket) async throws -> Void
+    ) async throws -> Bool {
+        while let id = self.id(of: instance) {
+            let isDone = try await self.withContainerLock(id, isTeardown: isTeardown, logMetadata: ["acquirer": "\(function)", "id": "\(id)"]) { context in
+                guard await self.id(of: instance) == id else { return false }
+                try await body(id, context)
+                return true
+            }
+            if isDone { return true }
+        }
+        return false
     }
 
     /// Lets others wait for a teardown of container `id`: see `withReservation`.
@@ -274,6 +337,8 @@ public actor ContainersService {
         var exits: [String: ExitStatus] = [:]
         /// The auto-remove containers that don't run.
         var reapable: [String] = []
+        /// The containers that were renamed while their VM ran, which it still does.
+        var renamed: Set<String> = []
     }
 
     private static func loadAtBoot(
@@ -287,7 +352,10 @@ public actor ContainersService {
             $0.isDirectory && $0.lastPathComponent != Self.retiredDirectory
         }
 
-        var bundles = directories.map { dir in StoredBundle(path: dir, loaded: Result { try Self.getContainerConfiguration(at: dir) }) }
+        var bundles = directories.map { dir in
+            StoredBundle(
+                path: dir, loaded: Result { try Self.getContainerConfiguration(at: dir) }, runtimeRecord: ContainerResource.Bundle(path: dir).runtimeRecord)
+        }
         Self.finishInterruptedRenames(&bundles, root: root, dnsDomain: dnsDomain, log: log)
         let retired = Self.retiredBundles(root: root)
 
@@ -296,16 +364,16 @@ public actor ContainersService {
             to: helpers,
             containers: bundles.compactMap { bundle in
                 guard let (config, _) = try? bundle.loaded.get(), config.id == bundle.path.lastPathComponent else { return nil }
-                return (configuration: config, bundle: bundle.path)
+                return .init(configuration: config, bundle: bundle.path, recordedRuntimeID: bundle.runtimeRecord?.runtimeID)
             },
-            retired: retired.compactMap(\.configuration))
+            retired: retired.compactMap { path, config, runtimeID in config.map { .init(configuration: $0, bundle: path, recordedRuntimeID: runtimeID) } })
 
         var state = BootState(exits: exits)
         let runningPods = Set(running.values.compactMap(\.snapshot.configuration.networkContainer))
-        for (path, configuration) in retired {
+        for (path, configuration, runtimeID) in retired {
             // The VM of one that is unreachable may still run: until a later boot, its ID stays taken.
             if let configuration, runningPods.contains(configuration.id) || unreachable.contains(configuration.id) {
-                state.retiredPods[configuration.id] = RetiredPod(configuration: configuration, bundle: path)
+                state.retiredPods[configuration.id] = RetiredPod(configuration: configuration, bundle: path, runtimeID: runtimeID ?? configuration.id)
             } else {
                 await Self.deleteBundle(at: path, configuration: configuration, plugins: runtimePlugins, log: log)
             }
@@ -328,7 +396,20 @@ public actor ContainersService {
                     )
                 }
 
-                state.containers[config.id] = running[config.id] ?? ContainerState(snapshot: .init(configuration: config, status: .stopped, networks: []))
+                var container = running[config.id] ?? ContainerState(snapshot: .init(configuration: config, status: .stopped, networks: []))
+                let record = bundle.runtimeRecord
+                container.instance = record?.instance ?? container.instance
+                if container.client != nil || runningPods.contains(config.id) || unreachable.contains(config.id) {
+                    container.runtimeID = record?.runtimeID ?? config.id
+                    if record == nil {
+                        try? ContainerResource.Bundle(path: dir).setRuntimeRecord(.init(runtimeID: config.id, instance: container.instance))
+                    } else if record?.isRenamed == true {
+                        state.renamed.insert(config.id)
+                    }
+                } else {
+                    ContainerResource.Bundle(path: dir).removeRuntimeRecord(log: log)
+                }
+                state.containers[config.id] = container
                 // One that is unreachable may still run from its bundle.
                 if running[config.id] == nil, !unreachable.contains(config.id), options?.autoRemove ?? false {
                     state.reapable.append(config.id)
@@ -343,14 +424,39 @@ public actor ContainersService {
                     ])
             }
         }
+
+        // The runtime reports the names that the attachments had when it was bootstrapped.
+        for (id, container) in state.containers where container.client != nil {
+            let pod = container.snapshot.configuration.networkContainer ?? id
+            let attachments = Self.named(container.snapshot.networks, by: state.containers[pod]?.snapshot.configuration ?? state.retiredPods[pod]?.configuration)
+            state.containers[id]?.snapshot.networks = attachments
+            state.containers[pod]?.attachments = attachments
+        }
         return state
     }
 
+    /// `attachments` of the VM of the container of `configuration`, with the hostnames they have there.
+    private static func named(_ attachments: [Attachment], by configuration: ContainerConfiguration?) -> [Attachment] {
+        guard let configuration, attachments.count == configuration.networks.count else {
+            return attachments
+        }
+        return zip(attachments, configuration.networks).map { $0.renamed(to: $1.options.hostname) }
+    }
+
+    /// `attachments` as the runtime of the container of `configuration` reports them, with their current hostnames.
+    private func named(_ attachments: [Attachment], reportedBy configuration: ContainerConfiguration) -> [Attachment] {
+        let pod = configuration.networkContainer ?? configuration.id
+        return Self.named(attachments, by: self.containers[pod]?.snapshot.configuration ?? self.retiredPods[pod]?.configuration)
+    }
+
     /// The bundles retired while their VM ran other containers, with their configuration if it's readable.
-    private static func retiredBundles(root: URL) -> [(path: URL, configuration: ContainerConfiguration?)] {
+    private static func retiredBundles(root: URL) -> [(path: URL, configuration: ContainerConfiguration?, runtimeID: String?)] {
         let retired = root.appendingPathComponent(Self.retiredDirectory)
         let paths = (try? FileManager.default.contentsOfDirectory(at: retired, includingPropertiesForKeys: nil)) ?? []
-        return paths.map { ($0, try? ContainerResource.Bundle(path: $0).configuration) }
+        return paths.map {
+            let bundle = ContainerResource.Bundle(path: $0)
+            return ($0, try? bundle.configuration, bundle.runtimeRecord?.runtimeID)
+        }
     }
 
     /// Runs the runtime's cleanup hook for the bundle at `path`, then deletes it.
@@ -444,6 +550,10 @@ public actor ContainersService {
 
     /// The attachments to network `id` of containers whose VM is running, also of those not started yet.
     func attachments(to id: String) async -> [Attachment] {
+        // A rename changes the names on the network first. It doesn't wait for a network, but fails.
+        while self.renames > 0 {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
         var attachments = [Attachment]()
         for state in self.containers.values {
             guard let client = state.client else { continue }
@@ -452,7 +562,7 @@ public actor ContainersService {
             if networks.isEmpty, configuration.networkContainer != nil || configuration.networks.contains(where: { $0.network == id }) {
                 // Not started yet, so only its runtime knows them.
                 do {
-                    networks = try await Timeout.abandon(after: .seconds(5)) { try await client.state().networks }
+                    networks = named(try await Timeout.abandon(after: .seconds(5)) { try await client.state().networks }, reportedBy: configuration)
                 } catch {
                     log.warning("failed to get a container's networks", metadata: ["id": "\(configuration.id)", "error": "\(error)"])
                 }
@@ -488,6 +598,8 @@ public actor ContainersService {
         let configuration: ContainerConfiguration
         /// Its bundle, which the VM runs from.
         let bundle: URL
+        /// What its helper is registered as.
+        let runtimeID: String
     }
 
     /// The snapshots of `containers` and, as stopped, of the `retired` pods.
@@ -631,8 +743,9 @@ public actor ContainersService {
         }
     }
 
-    /// Bootstrap the init process of the container.
-    public func bootstrap(id: String, stdio: [FileHandle?], dynamicEnv: [String: String]) async throws {
+    /// Bootstrap the init process of the container. Returns what identifies the container also when it is renamed.
+    @discardableResult
+    public func bootstrap(id: String, stdio: [FileHandle?], dynamicEnv: [String: String]) async throws -> UUID {
         log.debug(
             "ContainersService: enter",
             metadata: [
@@ -651,14 +764,14 @@ public actor ContainersService {
             )
         }
 
-        try await self.withContainerLock(id, logMetadata: ["acquirer": "\(#function)", "id": "\(id)"]) { context in
+        return try await self.withContainerLock(id, logMetadata: ["acquirer": "\(#function)", "id": "\(id)"]) { context in
             var state = try await self.getContainerState(id: id, context: context)
 
             // We've already bootstrapped this container. Ideally we should be able to
             // return some sort of error code from the sandbox svc to check here, but this
             // is also a very simple check and faster than doing an rpc to get the same result.
             if state.client != nil {
-                return
+                return state.instance
             }
 
             let path = self.containerRoot.appendingPathComponent(id)
@@ -668,7 +781,7 @@ public actor ContainersService {
             if let networkContainer = config.networkContainer {
                 try await self.bootstrapGuest(
                     id: id, podID: networkContainer, path: path, stdio: stdio, dynamicEnv: dynamicEnv, state: state, context: context)
-                return
+                return state.instance
             }
 
             var networkBootstrapInfos = [NetworkBootstrapInfo]()
@@ -684,40 +797,48 @@ public actor ContainersService {
                 // or in a new VM if they stopped since.
                 try await self.bootstrapInRunningHelper(
                     id: id, guest: nil, networkBootstrapInfos: networkBootstrapInfos, stdio: stdio, dynamicEnv: dynamicEnv, state: state, context: context)
-                return
+                return state.instance
             }
 
+            if let previous = state.runtimeID, previous != id {
+                // Deregistering its helper failed when it stopped.
+                try? await self.runtimeHelpers.deregister(Self.fullLaunchdServiceLabel(runtimeName: config.runtimeHandler, instanceId: previous))
+            }
+            let runtimeID = try await self.assignRuntimeID(to: state)
             do {
                 try await self.runtimeHelpers.register(
-                    self.runtimePlugins.first { $0.name == config.runtimeHandler }!, config, path)
+                    self.runtimePlugins.first { $0.name == config.runtimeHandler }!, runtimeID, path)
 
                 let runtime = state.snapshot.configuration.runtimeHandler
-                let runtimeClient = try await self.runtimeHelpers.connect(id, runtime, nil)
-                try await runtimeClient.bootstrap(stdio: stdio, networkBootstrapInfos: networkBootstrapInfos, dynamicEnv: dynamicEnv)
+                let runtimeClient = try await self.runtimeHelpers.connect(runtimeID, runtime, nil)
+                try await runtimeClient.bootstrap(root: path, stdio: stdio, networkBootstrapInfos: networkBootstrapInfos, dynamicEnv: dynamicEnv)
 
-                state.run = try await self.registerRun(of: id)
+                state.run = try await self.registerRun(of: state)
                 state.client = runtimeClient
+                state.runtimeID = runtimeID
                 await self.setContainerState(id, state, context: context)
             } catch {
                 let label = Self.fullLaunchdServiceLabel(
                     runtimeName: config.runtimeHandler,
-                    instanceId: id
+                    instanceId: runtimeID
                 )
 
-                await self.exitMonitor.stopTracking(id: id)
                 try? await self.runtimeHelpers.deregister(label)
+                await self.releaseRuntimeID(of: id)
                 throw error
             }
+            return state.instance
         }
     }
 
-    /// Create a new process in the container.
+    /// Create a new process in the container. Returns what identifies the container also when it is renamed.
+    @discardableResult
     public func createProcess(
         id: String,
         processID: String,
         config: ProcessConfiguration,
         stdio: [FileHandle?]
-    ) async throws {
+    ) async throws -> UUID {
         log.debug(
             "ContainersService: enter",
             metadata: [
@@ -744,12 +865,29 @@ public actor ContainersService {
             config: config,
             stdio: stdio
         )
+        return state.instance
+    }
+
+    /// The current IDs of process `processID` of container `id`, and of that container: if the caller has a
+    /// handle, those of the container `instance`, which was `id` when it got that.
+    private func currentIDs(id: String, processID: String, instance: UUID?) throws -> (id: String, processID: String) {
+        guard let instance else {
+            return (id, processID)
+        }
+        guard let current = self.id(of: instance) else {
+            // Another container may have the ID now.
+            throw Self.notFound(id: id)
+        }
+        return (current, Self.isInitProcess(id: id, processID: processID) ? current : processID)
     }
 
     /// Start a process in a container. This can either be a process created via
     /// createProcess, or the init process of the container which requires
     /// id == processID.
-    public func startProcess(id: String, processID: String) async throws {
+    ///
+    /// Like the other operations on processes, it finds a container renamed since `bootstrap` or
+    /// `createProcess` by the `instance` that they returned.
+    public func startProcess(id: String, processID: String, instance: UUID? = nil) async throws {
         log.debug(
             "ContainersService: enter",
             metadata: [
@@ -769,10 +907,11 @@ public actor ContainersService {
             )
         }
 
-        try await self.withContainerLock(id, logMetadata: ["acquirer": "\(#function)", "id": "\(id)", "processId": "\(processID)"]) { context in
+        let isInit = Self.isInitProcess(id: id, processID: processID)
+        let id = try self.currentIDs(id: id, processID: processID, instance: instance).id
+        let isFound = try await self.withContainerLock(of: self._getContainerState(id: id).instance) { id, context in
             var state = try await self.getContainerState(id: id, context: context)
 
-            let isInit = Self.isInitProcess(id: id, processID: processID)
             if state.snapshot.status == .running && isInit {
                 return
             }
@@ -781,6 +920,7 @@ public actor ContainersService {
             }
 
             let client = try state.getClient()
+            let processID = isInit ? state.runtimeProcessID(id) : processID
             guard isInit else {
                 try await client.startProcess(processID)
                 return
@@ -789,15 +929,20 @@ public actor ContainersService {
             do {
                 try await client.startProcess(processID)
 
-                try await self.trackExit(of: id, client: client)
+                try await self.trackExit(of: state, client: client)
 
                 state.markActive(try await client.state(), client: client)
+                state.snapshot.networks = await self.named(state.snapshot.networks, reportedBy: state.snapshot.configuration)
+                state.attachments = state.snapshot.networks
                 state.snapshot.startedDate = state.snapshot.startedDate ?? Date()
                 await self.setContainerState(id, state, context: context)
             } catch {
                 await self.tearDownFailedStart(id: id, client: client, run: state.run, context: context)
                 throw error
             }
+        }
+        guard isFound else {
+            throw Self.notFound(id: id)
         }
     }
 
@@ -880,7 +1025,7 @@ public actor ContainersService {
     }
 
     /// Send a signal to the container.
-    public func kill(id: String, processID: String, signal: String) async throws {
+    public func kill(id: String, processID: String, instance: UUID? = nil, signal: String) async throws {
         log.debug(
             "ContainersService: enter",
             metadata: [
@@ -901,12 +1046,13 @@ public actor ContainersService {
             )
         }
 
+        let (id, processID) = try self.currentIDs(id: id, processID: processID, instance: instance)
         let state = try self._getContainerState(id: id)
         let client = try state.getClient()
         do {
-            try await client.kill(processID, signal: signal)
+            try await client.kill(state.runtimeProcessID(processID), signal: signal)
         } catch {
-            await syncResumed(id: id, client: client)
+            await syncResumed(state.instance, client: client)
             throw error
         }
 
@@ -914,18 +1060,18 @@ public actor ContainersService {
         // container's init process, follow up with the same API-server cleanup
         // that `stop` performs.
         if processID == id, (try? Signal(signal)) == .kill {
-            try await handleContainerExit(id: id, run: state.run)
+            try await handleContainerExit(of: state.instance, run: state.run)
         } else {
-            await syncResumed(id: id, client: client)
+            await syncResumed(state.instance, client: client)
         }
     }
 
     /// The runtime resumes a paused container to deliver a signal; mark it running if it did.
-    private func syncResumed(id: String, client: RuntimeClient) async {
-        guard (try? self._getContainerState(id: id))?.snapshot.status == .paused else {
+    private func syncResumed(_ instance: UUID, client: RuntimeClient) async {
+        guard let id = self.id(of: instance), self.containers[id]?.snapshot.status == .paused else {
             return
         }
-        try? await self.withContainerLock(id, logMetadata: ["acquirer": "\(#function)", "id": "\(id)"]) { context in
+        _ = try? await self.withContainerLock(of: instance) { id, context in
             var state = try await self.getContainerState(id: id, context: context)
             guard state.snapshot.status == .paused, try await client.state().status == .running else {
                 return
@@ -977,7 +1123,7 @@ public actor ContainersService {
                 throw err
             }
         }
-        try await handleContainerExit(id: id, run: state.run)
+        try await handleContainerExit(of: state.instance, run: state.run)
     }
 
     public func dial(id: String, port: UInt32) async throws -> FileHandle {
@@ -1007,7 +1153,7 @@ public actor ContainersService {
 
     /// Wait waits for the container's init process or exec to exit and returns the
     /// exit status.
-    public func wait(id: String, processID: String) async throws -> ExitStatus {
+    public func wait(id: String, processID: String, instance: UUID? = nil) async throws -> ExitStatus {
         log.debug(
             "ContainersService: enter",
             metadata: [
@@ -1027,22 +1173,25 @@ public actor ContainersService {
             )
         }
 
-        if Self.isInitProcess(id: id, processID: processID) {
-            // Being deleted: its status isn't known yet.
-            while self.containers[id]?.client == nil, case .running = self.earlierRuns[id] {
+        if Self.isInitProcess(id: id, processID: processID),
+            let instance = instance ?? self.containers[id]?.instance ?? self.earlierRuns.first(where: { $0.value.id == id })?.key
+        {
+            while self.id(of: instance).flatMap({ self.containers[$0]?.client }) == nil, let run = self.earlierRuns[instance] {
+                if let status = run.status {
+                    return status
+                }
+                // Being deleted: its status isn't known yet.
                 try await Task.sleep(for: .milliseconds(50))
             }
-            if self.containers[id]?.client == nil, case .ended(let status) = self.earlierRuns[id] {
-                return status
-            }
         }
+        let (id, processID) = try self.currentIDs(id: id, processID: processID, instance: instance)
         let state = try self._getContainerState(id: id)
         let client = try state.getClient()
-        return try await client.wait(processID)
+        return try await client.wait(state.runtimeProcessID(processID))
     }
 
     /// Resize resizes the container's PTY if one exists.
-    public func resize(id: String, processID: String, size: Terminal.Size) async throws {
+    public func resize(id: String, processID: String, instance: UUID? = nil, size: Terminal.Size) async throws {
         log.trace(
             "ContainersService: enter",
             metadata: [
@@ -1062,9 +1211,10 @@ public actor ContainersService {
             )
         }
 
+        let (id, processID) = try self.currentIDs(id: id, processID: processID, instance: instance)
         let state = try self._getContainerState(id: id)
         let client = try state.getClient()
-        try await client.resize(processID, size: size)
+        try await client.resize(state.runtimeProcessID(processID), size: size)
     }
 
     // Get the logs for the container.
@@ -1195,7 +1345,9 @@ public actor ContainersService {
 
         let state = try self._getContainerState(id: id)
         let client = try state.getClient()
-        return try await client.statistics()
+        var stats = try await client.statistics()
+        stats.id = id
+        return stats
     }
 
     /// Delete a container and its resources.
@@ -1238,7 +1390,7 @@ public actor ContainersService {
             )
             let client = try state.getClient()
             try await client.stop(options: opts)
-            try await self.withContainerLock(id, isTeardown: true, logMetadata: ["acquirer": "\(#function)", "id": "\(id)"]) { context in
+            try await self.withContainerLock(of: state.instance, isTeardown: true) { id, context in
                 self.log.info(
                     "ContainersService: attempt cleanup",
                     metadata: [
@@ -1261,7 +1413,7 @@ public actor ContainersService {
                 message: "container \(id) is \(state.snapshot.status) and can not be deleted"
             )
         default:
-            try await self.withContainerLock(id, isTeardown: true, logMetadata: ["acquirer": "\(#function)", "id": "\(id)"]) { context in
+            try await self.withContainerLock(of: state.instance, isTeardown: true) { id, context in
                 // It may have been started since: running, or bootstrapped and about to be.
                 if !force, let current = try? await self.getContainerState(id: id, context: context),
                     current.snapshot.status != .stopped || (current.run != nil && current.run != state.run)
@@ -1273,7 +1425,11 @@ public actor ContainersService {
         }
     }
 
-    /// Rename a stopped container.
+    /// Rename a container.
+    ///
+    /// The runtime of a running one keeps knowing it by its `runtimeID`, which the bundle records before
+    /// anything else changes. Moving the bundle to the new ID then makes the rename take effect: if the API
+    /// server crashes before, the next one keeps the old ID, and after, it finishes the rename.
     public func rename(id: String, newId: String) async throws {
         log.debug(
             "ContainersService: enter",
@@ -1295,73 +1451,113 @@ public actor ContainersService {
         }
 
         try await self.withReservation(id, and: newId, logMetadata: ["acquirer": "\(#function)", "id": "\(id)"]) { context in
-            let state = try await self.getContainerState(id: id, context: context)
-            let guests = await self.guests(of: id)
-            try Self.checkRenamable(state, guests: guests)
-            if let plugin = state.snapshot.configuration.labels[ResourceLabelKeys.plugin] {
-                throw ContainerizationError(.invalidArgument, message: "container \(id) is managed by plugin \(plugin) and can not be renamed")
-            }
-            try await self.checkIDFree(newId)
-
-            let previous = state.snapshot.configuration
-            let config = previous.renamed(to: newId, dnsDomain: self.containerSystemConfig.dns.domain)
-            try AttachmentNameValidator.validate(networks: config.networks, existing: await self.attachments(excluding: id))
-
-            let path = self.containerRoot.appendingPathComponent(id)
-            let newPath = self.containerRoot.appendingPathComponent(newId)
-            let previousGuests = guests.map {
-                GuestBundle(path: self.containerRoot.appendingPathComponent($0.snapshot.id), configuration: $0.snapshot.configuration)
-            }
-            let renamedGuests = previousGuests.map { $0.sharingNetwork(of: newId) }
-            try FileManager.default.moveItem(at: path, to: newPath)
-            do {
-                try Self.finishRename(at: newPath, from: path, configuration: config, guests: renamedGuests)
-            } catch {
-                do {
-                    try Self.store(previousGuests)
-                    try FileManager.default.moveItem(at: newPath, to: path)
-                } catch let rollbackError {
-                    // The bundle stays under the new ID, where the next boot finishes the rename if this can't.
-                    try? Self.finishRename(at: newPath, from: path, configuration: config, guests: renamedGuests)
-                    await self.commitRename(state, guests: guests, configuration: config, context: context)
-                    self.log.error(
-                        "failed to roll back container rename",
-                        metadata: [
-                            "id": "\(id)",
-                            "newId": "\(newId)",
-                            "error": "\(rollbackError)",
-                        ])
-                    throw error
-                }
-                do {
-                    try Self.relocateBundle(at: path, from: newPath, configuration: previous)
-                } catch let rollbackError {
-                    self.log.error(
-                        "failed to roll back container rename",
-                        metadata: [
-                            "id": "\(id)",
-                            "newId": "\(newId)",
-                            "error": "\(rollbackError)",
-                        ])
-                }
-                throw error
-            }
-
-            await self.commitRename(state, guests: guests, configuration: config, context: context)
+            try await self.rename(id: id, newId: newId, context: context)
         }
     }
 
-    /// Fails unless the container of `state` and the containers sharing its network (`guests`) are stopped.
-    static func checkRenamable(_ state: ContainerState, guests: [ContainerState]) throws {
-        let id = state.snapshot.id
-        guard state.isIdle else {
-            throw ContainerizationError(.invalidState, message: "container \(id) must be stopped to be renamed")
+    private func rename(id: String, newId: String, context: ContainerLocks.Ticket) async throws {
+        self.renames += 1
+        defer { self.renames -= 1 }
+        let state = try self.getContainerState(id: id, context: context)
+        let guests = self.guests(of: id)
+        guard !state.isStarting, [.stopped, .running, .paused].contains(state.snapshot.status) else {
+            throw ContainerizationError(.invalidState, message: "container \(id) is \(state.statusDescription) and can not be renamed yet")
         }
-        // Guests run in the VM of `id`, so they normally stop with it; one being bootstrapped may not have yet.
-        let active = guests.filter { !$0.isIdle }
-        guard active.isEmpty else {
-            throw ContainerizationError(
-                .invalidState, message: "container \(id) can not be renamed: containers \(Self.ids(active)) share its network and must be stopped")
+        if let plugin = state.snapshot.configuration.labels[ResourceLabelKeys.plugin] {
+            throw ContainerizationError(.invalidArgument, message: "container \(id) is managed by plugin \(plugin) and can not be renamed")
+        }
+        try self.checkIDFree(newId)
+
+        let previous = state.snapshot.configuration
+        let config = previous.renamed(to: newId, dnsDomain: self.containerSystemConfig.dns.domain)
+        try AttachmentNameValidator.validate(networks: config.networks, existing: self.attachments(excluding: id))
+
+        let path = self.containerRoot.appendingPathComponent(id)
+        let newPath = self.containerRoot.appendingPathComponent(newId)
+        let previousGuests = guests.map {
+            GuestBundle(path: self.containerRoot.appendingPathComponent($0.snapshot.id), configuration: $0.snapshot.configuration)
+        }
+        let renamedGuests = previousGuests.map { $0.sharingNetwork(of: newId) }
+        if let runtimeID = state.runtimeID {
+            try ContainerResource.Bundle(path: path).setRuntimeRecord(.init(runtimeID: runtimeID, instance: state.instance, isRenamed: true))
+        }
+        try await self.renameAttachments(state.attachments, from: previous, to: config)
+        do {
+            try FileManager.default.moveItem(at: path, to: newPath)
+        } catch {
+            await self.applyNames(Array(zip(state.attachments, previous.networks.map(\.options))))
+            throw error
+        }
+        do {
+            try Self.finishRename(at: newPath, from: path, configuration: config, guests: renamedGuests)
+        } catch {
+            do {
+                try Self.store(previousGuests)
+                try FileManager.default.moveItem(at: newPath, to: path)
+            } catch let rollbackError {
+                // The bundle stays under the new ID, where the next boot finishes the rename if this can't.
+                try? Self.finishRename(at: newPath, from: path, configuration: config, guests: renamedGuests)
+                await self.commitRename(state, guests: guests, configuration: config, context: context)
+                self.log.error(
+                    "failed to roll back container rename",
+                    metadata: [
+                        "id": "\(id)",
+                        "newId": "\(newId)",
+                        "error": "\(rollbackError)",
+                    ])
+                throw error
+            }
+            do {
+                try Self.relocateBundle(at: path, from: newPath, configuration: previous)
+            } catch let rollbackError {
+                self.log.error(
+                    "failed to roll back container rename",
+                    metadata: [
+                        "id": "\(id)",
+                        "newId": "\(newId)",
+                        "error": "\(rollbackError)",
+                    ])
+            }
+            await self.applyNames(Array(zip(state.attachments, previous.networks.map(\.options))))
+            throw error
+        }
+
+        await self.commitRename(state, guests: guests, configuration: config, context: context)
+    }
+
+    /// Gives the `attachments` of a running VM the names in `configuration` instead of those in `previous`, on
+    /// all their networks or none.
+    private func renameAttachments(
+        _ attachments: [Attachment], from previous: ContainerConfiguration, to configuration: ContainerConfiguration
+    ) async throws {
+        let changed = zip(attachments, zip(previous.networks, configuration.networks)).filter { $1.0.options.hostname != $1.1.options.hostname }
+        do {
+            for (attachment, (_, network)) in changed {
+                try await self.renameAttachment(attachment, network.options)
+            }
+        } catch {
+            // The one that failed too: its answer may only have been late.
+            await self.applyNames(changed.map { ($0, $1.0.options) })
+            throw error
+        }
+    }
+
+    /// Gives attachments of running VMs the names they should have, as far as possible.
+    private func applyNames(_ names: [(Attachment, AttachmentOptions)]) async {
+        let rename = self.renameAttachment
+        let log = self.log
+        await withTaskGroup(of: Void.self) { group in
+            for (attachment, options) in names {
+                group.addTask {
+                    do {
+                        try await rename(attachment, options)
+                    } catch {
+                        log.error(
+                            "failed to set the names of an attachment",
+                            metadata: ["network": "\(attachment.network)", "hostname": "\(options.hostname)", "error": "\(error)"])
+                    }
+                }
+            }
         }
     }
 
@@ -1382,6 +1578,7 @@ public actor ContainersService {
     struct StoredBundle {
         let path: URL
         var loaded: Result<(ContainerConfiguration, ContainerCreateOptions?), any Error>
+        var runtimeRecord: RuntimeRecord? = nil
     }
 
     /// Stores the configuration of each of `guests` in its bundle.
@@ -1414,11 +1611,15 @@ public actor ContainersService {
         var state = state
         let id = state.snapshot.id
         state.snapshot.configuration = configuration
-        await self.setContainerState(id, nil, context: context)
+        state.snapshot.networks = Self.named(state.snapshot.networks, by: configuration)
+        state.attachments = Self.named(state.attachments, by: configuration)
         self.forgetEarlierRun(of: configuration.id)
+        self.earlierRuns[state.instance]?.id = configuration.id
         await self.setContainerState(configuration.id, state, context: context)
+        await self.setContainerState(id, nil, context: context)
         for var guest in guests {
             guest.snapshot.configuration.networkContainer = configuration.id
+            guest.snapshot.networks = Self.named(guest.snapshot.networks, by: configuration)
             await self.setContainerState(guest.snapshot.id, guest, context: context)
         }
     }
@@ -1635,10 +1836,19 @@ public actor ContainersService {
 
         switch state.snapshot.status {
         case .running:
-            let client = try state.getClient()
-            let snapshot = rootfs.appendingPathExtension("snapshot")
+            // Not in the bundle, which a rename moves. What is left in this directory is deleted at boot.
+            let retired = self.containerRoot.appendingPathComponent(Self.retiredDirectory)
+            try FileManager.default.createDirectory(at: retired, withIntermediateDirectories: true)
+            let snapshot = retired.appendingPathComponent("\(UUID().uuidString).snapshot")
             defer { try? FileManager.default.removeItem(at: snapshot) }
-            try await client.snapshotDisk(imagePath: rootfs.path, destinationPath: snapshot.path)
+            let isRunning = try await self.withContainerLock(of: state.instance) { id, context in
+                let client = try await self.getContainerState(id: id, context: context).getClient()
+                let rootfs = ContainerResource.Bundle(path: self.containerRoot.appendingPathComponent(id)).containerRootfsBlock
+                try await client.snapshotDisk(imagePath: rootfs.path, destinationPath: snapshot.path)
+            }
+            guard isRunning else {
+                throw Self.notFound(id: id)
+            }
             try EXT4.EXT4Reader(blockDevice: FilePath(snapshot)).export(archive: FilePath(archive))
         case .stopped:
             try EXT4.EXT4Reader(blockDevice: FilePath(rootfs)).export(archive: FilePath(archive))
@@ -1659,42 +1869,78 @@ public actor ContainersService {
         try await client.clean(id: id)
     }
 
-    /// Starts a new run of container `id`, whose exit will be handled.
-    private func registerRun(of id: String) async throws -> UUID {
+    /// Chooses what the runtime knows the container of `state` by in the VM it is about to run in, and records it
+    /// in the bundle: its ID, or another while a container that was renamed since still has that one.
+    private func assignRuntimeID(to state: ContainerState) throws -> String {
+        let id = state.snapshot.id
+        let bundle = ContainerResource.Bundle(path: self.containerRoot.appendingPathComponent(id))
+        // Not a longer form of the ID, as names of launchd services have a length limit.
+        let runtimeID = self.isRuntimeIDOfAnother(id) ? UUID().uuidString.lowercased() : id
+        try bundle.setRuntimeRecord(.init(runtimeID: runtimeID, instance: state.instance))
+        return runtimeID
+    }
+
+    /// Whether a container renamed since has `id` as its runtime ID.
+    private func isRuntimeIDOfAnother(_ id: String) -> Bool {
+        self.containers.contains { $0.key != id && $0.value.runtimeID == id } || self.retiredPods.values.contains { $0.runtimeID == id }
+    }
+
+    /// Forgets the VM of container `id`, and how the runtime knew it there.
+    private func releaseRuntimeID(of id: String) {
+        guard self.containers[id] != nil else { return }
+        self.containers[id]?.runtimeID = nil
+        self.containers[id]?.attachments = []
+        ContainerResource.Bundle(path: self.containerRoot.appendingPathComponent(id)).removeRuntimeRecord(log: self.log)
+    }
+
+    /// Starts a new run of the container of `state`, whose exit will be handled.
+    private func registerRun(of state: ContainerState) async throws -> UUID {
         let run = UUID()
-        self.forgetEarlierRun(of: id)
-        try await self.exitMonitor.registerProcess(id: id) { id, code in
-            try await self.handleContainerExit(id: id, run: run, code: code)
+        let instance = state.instance
+        self.forgetEarlierRun(of: state.snapshot.id)
+        try await self.exitMonitor.registerProcess(id: run.uuidString) { _, code in
+            try await self.handleContainerExit(of: instance, run: run, code: code)
         }
         return run
     }
 
-    private func forgetEarlierRun(of id: String) {
-        self.earlierRuns[id] = nil
+    private func stopTracking(_ run: UUID?) async {
+        if let run {
+            await self.exitMonitor.stopTracking(id: run.uuidString)
+        }
     }
 
-    /// Keeps how container `id` ended if an earlier API server started it. Its helper must still run, unless
+    private func forgetEarlierRun(of id: String) {
+        self.earlierRuns = self.earlierRuns.filter { $0.value.id != id }
+    }
+
+    /// Keeps how the container of `state` ended if an earlier API server started it. Its helper must still run, unless
     /// `status` is known.
-    private func recordEarlierExit(of id: String, client: RuntimeClient, status: ExitStatus? = nil) async {
-        guard case .running = self.earlierRuns[id] else { return }
+    private func recordEarlierExit(of state: ContainerState, client: RuntimeClient, status: ExitStatus? = nil) async {
+        let id = state.snapshot.id
+        let runtimeID = state.runtimeProcessID(id)
+        guard let run = self.earlierRuns[state.instance], run.status == nil else { return }
         var status = status
         if status == nil {
             do {
-                status = try await Timeout.abandon(after: .seconds(5)) { try await client.wait(id) }
+                status = try await Timeout.abandon(after: .seconds(5)) { try await client.wait(runtimeID) }
             } catch {
                 self.log.warning("failed to get exit status", metadata: ["id": "\(id)", "error": "\(error)"])
             }
         }
         // It is -1 if the runtime doesn't know it.
-        self.earlierRuns[id] = status.flatMap { $0.exitCode >= 0 ? .ended($0) : nil }
+        self.earlierRuns[state.instance] = status.flatMap { $0.exitCode >= 0 ? .init(id: id, status: $0) : nil }
     }
 
-    /// Handles the exit of container `id` once its init process ends: see `registerRun`.
-    private func trackExit(of id: String, client: RuntimeClient) async throws {
+    /// Handles the exit of the container of `state` once its init process ends: see `registerRun`.
+    private func trackExit(of state: ContainerState, client: RuntimeClient) async throws {
+        guard let run = state.run else { return }
         let log = self.log
-        try await self.exitMonitor.track(id: id) {
+        let id = state.snapshot.id
+        let runtimeID = state.runtimeProcessID(id)
+        try await self.exitMonitor.track(id: run.uuidString) {
             log.info("registering container with exit monitor", metadata: ["id": "\(id)"])
-            let code = try await client.wait(id)
+            let code = try await client.wait(runtimeID)
             log.info(
                 "container finished in exit monitor",
                 metadata: [
@@ -1705,8 +1951,8 @@ public actor ContainersService {
         }
     }
 
-    private func handleContainerExit(id: String, run: UUID?, code: ExitStatus? = nil) async throws {
-        try await self.withContainerLock(id, isTeardown: true, logMetadata: ["acquirer": "\(#function)", "id": "\(id)"]) { [self] context in
+    private func handleContainerExit(of instance: UUID, run: UUID?, code: ExitStatus? = nil) async throws {
+        try await self.withContainerLock(of: instance, isTeardown: true) { [self] id, context in
             try await handleContainerExit(id: id, run: run, code: code, context: context)
         }
     }
@@ -1733,7 +1979,7 @@ public actor ContainersService {
             return
         }
 
-        await self.exitMonitor.stopTracking(id: id)
+        await self.stopTracking(run)
         let wasActive = state.client != nil
 
         // Shutdown and deregister the runtime service
@@ -1747,7 +1993,7 @@ public actor ContainersService {
         // is already dead (e.g., killed externally), we should still continue
         // with state cleanup.
         if let client = state.client {
-            await self.recordEarlierExit(of: id, client: client, status: code)
+            await self.recordEarlierExit(of: state, client: client, status: code)
             do {
                 try await client.shutdown()
             } catch {
@@ -1774,14 +2020,19 @@ public actor ContainersService {
     /// Deregisters the helper whose VM ran the container of `config`, once nothing runs in that VM.
     private func releaseHelper(of config: ContainerConfiguration, wasActive: Bool) async {
         let id = config.networkContainer ?? config.id
+        if config.networkContainer != nil {
+            self.releaseRuntimeID(of: config.id)
+        }
         guard wasActive, self.containers[id]?.client == nil, self.activeGuests(of: id).isEmpty else {
             return
         }
 
         // Launchd terminates the process. This may fail if the service was already deregistered or the process was killed externally.
-        let label = Self.fullLaunchdServiceLabel(runtimeName: config.runtimeHandler, instanceId: id)
+        let runtimeID = self.containers[id]?.runtimeID ?? self.retiredPods[id]?.runtimeID ?? id
+        let label = Self.fullLaunchdServiceLabel(runtimeName: config.runtimeHandler, instanceId: runtimeID)
         do {
             try await self.runtimeHelpers.deregister(label)
+            self.releaseRuntimeID(of: id)
             self.log.info("deregistered runtime service", metadata: ["id": "\(id)"])
         } catch {
             self.log.error(
@@ -1831,20 +2082,20 @@ public actor ContainersService {
         state: ContainerState,
         context: ContainerLocks.Ticket
     ) async throws {
-        guard let pod = self.containers[podID], pod.client != nil, pod.snapshot.status == .running else {
+        guard let pod = self.containers[podID], pod.client != nil, pod.snapshot.status == .running, let podRuntimeID = pod.runtimeID else {
             throw ContainerizationError(.invalidState, message: "container \(podID) must be running to share its network")
         }
         // The container holding `podID` may not be the one this container was checked against at create time.
         try await self.validateNetworkContainer(podID, for: state.snapshot.configuration)
         try await self.bootstrapInRunningHelper(
-            id: id, guest: (pod: podID, root: path), networkBootstrapInfos: [], stdio: stdio, dynamicEnv: dynamicEnv, state: state, context: context)
+            id: id, guest: podRuntimeID, networkBootstrapInfos: [], stdio: stdio, dynamicEnv: dynamicEnv, state: state, context: context)
     }
 
-    /// Bootstraps container `id` in a runtime helper that already runs a VM: the helper of `guest.pod`,
-    /// else the container's own.
+    /// Bootstraps container `id` in a runtime helper that already runs a VM: that of the pod with the runtime
+    /// ID `guest`, else the container's own.
     private func bootstrapInRunningHelper(
         id: String,
-        guest: (pod: String, root: URL)?,
+        guest pod: String?,
         networkBootstrapInfos: [NetworkBootstrapInfo],
         stdio: [FileHandle?],
         dynamicEnv: [String: String],
@@ -1852,19 +2103,25 @@ public actor ContainersService {
         context: ContainerLocks.Ticket
     ) async throws {
         var state = state
+        let path = self.containerRoot.appendingPathComponent(id)
+        let runtimeID = try pod != nil ? self.assignRuntimeID(to: state) : state.runtimeID ?? id
+        state.runtimeID = runtimeID
         var runtimeClient: RuntimeClient?
         do {
-            let client = try await self.runtimeHelpers.connect(id, state.snapshot.configuration.runtimeHandler, guest)
+            let client = try await self.runtimeHelpers.connect(
+                runtimeID, state.snapshot.configuration.runtimeHandler, pod.map { (pod: $0, root: path) })
             runtimeClient = client
-            try await client.bootstrap(stdio: stdio, networkBootstrapInfos: networkBootstrapInfos, dynamicEnv: dynamicEnv)
-            state.run = try await self.registerRun(of: id)
+            try await client.bootstrap(root: path, stdio: stdio, networkBootstrapInfos: networkBootstrapInfos, dynamicEnv: dynamicEnv)
+            state.run = try await self.registerRun(of: state)
             state.client = client
             await self.setContainerState(id, state, context: context)
         } catch {
-            await self.exitMonitor.stopTracking(id: id)
             // Take the container back out of the VM, which keeps running the others.
             try? await runtimeClient?.stop(options: .default)
             try? await runtimeClient?.shutdown()
+            if pod != nil {
+                self.releaseRuntimeID(of: id)
+            }
             throw error
         }
     }
@@ -1936,7 +2193,7 @@ public actor ContainersService {
         // To be pedantic. This is only needed if something in the "launch
         // the init process" lifecycle fails before actually fork+exec'ing
         // the OCI runtime.
-        await self.exitMonitor.stopTracking(id: id)
+        await self.stopTracking(state.run)
         let path = self.containerRoot.appendingPathComponent(id)
 
         // Try to get config for service deregistration
@@ -1966,16 +2223,17 @@ public actor ContainersService {
         if let client {
             // Bootstrapped and not started: a VM other containers keep running holds it until it stops.
             try? await client.stop(options: .default)
-            await self.recordEarlierExit(of: id, client: client)
+            await self.recordEarlierExit(of: state, client: client)
             try? await client.shutdown()
         }
         if let config {
             await self.releaseHelper(of: config, wasActive: wasActive)
-            if config.networkContainer == nil, self.activeGuests(of: id).isEmpty {
-                // In case an earlier deregistration failed: the label would keep the ID from starting again.
-                let label = Self.fullLaunchdServiceLabel(runtimeName: config.runtimeHandler, instanceId: id)
-                try? await self.runtimeHelpers.deregister(label)
-            }
+        }
+        let runtimeID = self.containers[id]?.runtimeID ?? id
+        if let config, config.networkContainer == nil, self.activeGuests(of: id).isEmpty, runtimeID != id || !self.isRuntimeIDOfAnother(id) {
+            // In case an earlier deregistration failed: the label would keep the ID from starting again.
+            let label = Self.fullLaunchdServiceLabel(runtimeName: config.runtimeHandler, instanceId: runtimeID)
+            try? await self.runtimeHelpers.deregister(label)
         }
 
         // The helper runs the VM from the bundle until containers sharing its network stop. A container
@@ -1985,11 +2243,11 @@ public actor ContainersService {
             do {
                 try FileManager.default.createDirectory(at: retired.deletingLastPathComponent(), withIntermediateDirectories: true)
                 try FileManager.default.moveItem(at: path, to: retired)
-                self.retiredPods[id] = RetiredPod(configuration: config, bundle: retired)
+                self.retiredPods[id] = RetiredPod(configuration: config, bundle: retired, runtimeID: runtimeID)
                 return
             } catch {
                 // Left in place for the VM, and deleted with it. Until then a restarted API server lists it again.
-                self.retiredPods[id] = RetiredPod(configuration: config, bundle: path)
+                self.retiredPods[id] = RetiredPod(configuration: config, bundle: path, runtimeID: runtimeID)
                 self.log.warning("failed to retire bundle of container", metadata: ["id": "\(id)", "error": "\(error)"])
                 return
             }
@@ -2034,12 +2292,13 @@ public actor ContainersService {
     /// `includingRemoved` also finds a container being removed, which is stopped.
     private func _getContainerState(id: String, includingRemoved: Bool = false) throws -> ContainerState {
         guard let state = self.containers[id], includingRemoved || !state.isBeingRemoved else {
-            throw ContainerizationError(
-                .notFound,
-                message: "container with ID \(id) not found"
-            )
+            throw Self.notFound(id: id)
         }
         return state
+    }
+
+    private static func notFound(id: String) -> ContainerizationError {
+        ContainerizationError(.notFound, message: "container with ID \(id) not found")
     }
 
     private static func isInitProcess(id: String, processID: String) -> Bool {
@@ -2065,7 +2324,42 @@ public actor ContainersService {
     }
 }
 
+/// How the runtime knows a container whose VM runs, and what process handles refer to it by, kept in its bundle
+/// from bootstrap until the VM stops, so that both outlive the API server.
+struct RuntimeRecord: Codable {
+    /// See `ContainersService.ContainerState`.
+    let runtimeID: String
+    let instance: UUID
+    /// It was renamed since its VM started, so its names on its networks may need an update.
+    var isRenamed = false
+}
+
+extension ContainerResource.Bundle {
+    private static let runtimeRecordFilename = "runtime-record.json"
+
+    var runtimeRecord: RuntimeRecord? { try? load(filename: Self.runtimeRecordFilename) }
+
+    func setRuntimeRecord(_ record: RuntimeRecord) throws {
+        try write(filename: Self.runtimeRecordFilename, value: record, options: .atomic)
+    }
+
+    func removeRuntimeRecord(log: Logger) {
+        let path = filePath(for: Self.runtimeRecordFilename)
+        guard FileManager.default.fileExists(atPath: path.path) else { return }
+        do {
+            try FileManager.default.removeItem(at: path)
+        } catch {
+            log.error("failed to remove a container's runtime record", metadata: ["path": "\(path.path)", "error": "\(error)"])
+        }
+    }
+}
+
 extension XPCMessage {
+    /// Which container a process handle refers to, if it says.
+    func containerInstance() -> UUID? {
+        self.string(key: .containerInstance).flatMap { UUID(uuidString: $0) }
+    }
+
     func signal() throws -> String {
         guard let signal = self.string(key: .signal) else {
             throw ContainerizationError(.invalidArgument, message: "missing signal in xpc message")

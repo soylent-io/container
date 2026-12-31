@@ -189,23 +189,4 @@ struct ContainersServiceRenameTests {
             }
         }
     }
-
-    @Test
-    func renameRequiresStoppedContainerAndGuests() async throws {
-        func state(_ id: String, _ status: RuntimeStatus, pod: String? = nil) -> ContainersService.ContainerState {
-            let config = pod.map { Fixture.guestConfiguration(id: id, pod: $0) } ?? Fixture.configuration(id: id)
-            return .init(snapshot: ContainerSnapshot(configuration: config, status: status, networks: [], startedDate: nil))
-        }
-
-        for status in [RuntimeStatus.running, .paused, .stopping, .unknown] {
-            await Fixture.expectError(.invalidState) { try ContainersService.checkRenamable(state("pod", status), guests: []) }
-        }
-        for status in [RuntimeStatus.running, .paused] {
-            await Fixture.expectError(.invalidState) {
-                try ContainersService.checkRenamable(state("pod", .stopped), guests: [state("a", status, pod: "pod")])
-            }
-        }
-        try ContainersService.checkRenamable(state("pod", .stopped), guests: [state("a", .stopped, pod: "pod")])
-        try ContainersService.checkRenamable(state("a", .stopped, pod: "pod"), guests: [])
-    }
 }
