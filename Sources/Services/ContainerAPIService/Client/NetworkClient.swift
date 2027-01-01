@@ -96,7 +96,7 @@ public struct NetworkClient: Sendable {
     public func list() async throws -> [NetworkResource] {
         let request = XPCMessage(route: .networkList)
 
-        let response = try await xpcSend(message: request, timeout: .seconds(1))
+        let response = try await xpcSend(message: request, timeout: .seconds(10))
 
         guard let resourceData = response.dataNoCopy(key: .networkResources) else {
             return []
