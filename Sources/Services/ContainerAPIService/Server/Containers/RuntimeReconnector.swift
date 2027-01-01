@@ -20,7 +20,7 @@ import Containerization
 import Foundation
 import Logging
 
-/// The helper of container `id`, running in launchd.
+/// The helper of the container with the runtime ID `id`, running in launchd.
 public struct RuntimeHelper: Sendable, Hashable {
     let runtime: String
     let id: String
@@ -30,8 +30,16 @@ public struct RuntimeHelper: Sendable, Hashable {
 struct RuntimeReconnector: Sendable {
     enum Outcome {
         case running(ContainersService.ContainerState)
-        /// Ended since the API server crashed.
-        case ended(ExitStatus)
+        /// Counts as stopped. `status` is how it ended since the API server crashed, if that is known. If
+        /// `isHelperLeft`, its helper couldn't be deregistered, and its VM may still run.
+        case stopped(status: ExitStatus?, isHelperLeft: Bool)
+    }
+
+    struct Member: Sendable {
+        let configuration: ContainerConfiguration
+        /// What the bundle records as `ContainersService.ContainerState.runtimeID`.
+        let recordedRuntimeID: String?
+        var runtimeID: String { recordedRuntimeID ?? configuration.id }
     }
 
     let helpers: RuntimeHelpers
@@ -45,30 +53,36 @@ struct RuntimeReconnector: Sendable {
     /// deregistered too: its container couldn't be managed, nor started again while it has the label.
     ///
     /// - Returns: What is known about containers, by ID.
-    func reconnect(to remaining: [RuntimeHelper], containers: [ContainerConfiguration]) async -> [String: Outcome] {
-        await withTaskGroup(of: (String, Outcome?).self) { group in
+    func reconnect(to remaining: [RuntimeHelper], containers: [Member]) async -> [String: Outcome] {
+        // A container whose ID is still the runtime ID of one that was renamed doesn't run: it would have recorded another.
+        let recorded = Set(containers.compactMap(\.recordedRuntimeID))
+        let owners = containers.filter { $0.recordedRuntimeID != nil || !recorded.contains($0.runtimeID) }
+        return await withTaskGroup(of: (String, Outcome)?.self) { group in
             for helper in remaining {
-                let configuration = containers.first { $0.id == helper.id && $0.runtimeHandler == helper.runtime }
-                group.addTask { (helper.id, await self.reconnect(to: helper, configuration: configuration)) }
+                let owner = owners.first { $0.runtimeID == helper.id && $0.configuration.runtimeHandler == helper.runtime }
+                group.addTask {
+                    // Another runtime may have left a helper with the same ID.
+                    let outcome = await self.reconnect(to: helper, configuration: owner?.configuration)
+                    return owner.map { ($0.configuration.id, outcome) }
+                }
             }
-            return await group.reduce(into: [:]) { result, helper in
-                // Another runtime may have left a helper with the same ID.
-                if let outcome = helper.1 {
-                    result[helper.0] = outcome
+            return await group.reduce(into: [:]) { result, known in
+                if let (id, outcome) = known {
+                    result[id] = outcome
                 }
             }
         }
     }
 
-    private func reconnect(to helper: RuntimeHelper, configuration: ContainerConfiguration?) async -> Outcome? {
-        var outcome: Outcome?
+    private func reconnect(to helper: RuntimeHelper, configuration: ContainerConfiguration?) async -> Outcome {
+        var exitStatus: ExitStatus?
         if let configuration {
             do {
                 // The connection to a helper that hangs only ends with the helper.
                 let (client, sandbox, status) = try await HelperReadiness.awaitReady(
                     timeout: self.timeout,
                     request: { try await self.query(helper) },
-                    expire: { await self.deregister(helper) }
+                    expire: { _ = await self.deregister(helper) }
                 )
                 guard sandbox.status == .stopped else {
                     self.log.info("reconnected to a runtime helper", metadata: ["id": "\(helper.id)"])
@@ -76,14 +90,14 @@ struct RuntimeReconnector: Sendable {
                         configuration: configuration, status: .running, networks: sandbox.networks, startedDate: sandbox.containers.first?.startedDate)
                     return .running(.init(snapshot: snapshot, client: client))
                 }
-                outcome = status.map { .ended($0) }
+                exitStatus = status
             } catch {
                 self.log.error(
                     "failed to reconnect to a runtime helper: its container is stopped", metadata: ["id": "\(helper.id)", "error": "\(error)"])
             }
         }
-        await self.deregister(helper)
-        return outcome
+        let isHelperLeft = await !self.deregister(helper)
+        return .stopped(status: exitStatus, isHelperLeft: isHelperLeft)
     }
 
     /// What `helper` reports about its container, and how it ended if that is known.
@@ -98,12 +112,15 @@ struct RuntimeReconnector: Sendable {
         return (client, sandbox, try await client.wait(helper.id).ifKnown)
     }
 
-    private func deregister(_ helper: RuntimeHelper) async {
+    /// Returns false if the helper may still be there.
+    private func deregister(_ helper: RuntimeHelper) async -> Bool {
         self.log.info("deregistering runtime service left from an earlier run", metadata: ["id": "\(helper.id)"])
         do {
             try await self.helpers.deregister(ContainersService.fullLaunchdServiceLabel(runtimeName: helper.runtime, instanceId: helper.id))
+            return true
         } catch {
             self.log.warning("failed to deregister service", metadata: ["id": "\(helper.id)", "error": "\(error)"])
+            return false
         }
     }
 }

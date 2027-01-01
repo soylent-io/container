@@ -40,6 +40,11 @@ extension ContainerClient {
         return (found, notFoundErrors)
     }
 
+    /// Whether `id` still is the container of `configuration`, which may have been renamed since.
+    func isCurrent(id: String, _ configuration: ContainerConfiguration) async -> Bool {
+        (try? await get(id: id))?.configuration.creationDate == configuration.creationDate
+    }
+
     /// Looks up a single container through `filters`, throwing a not-found error if it doesn't exist
     /// or `filters` hides it.
     func findContainer(id: String, filters: ContainerListFilters) async throws -> ContainerSnapshot {

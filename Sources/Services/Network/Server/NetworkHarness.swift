@@ -17,6 +17,7 @@
 import ContainerNetworkClient
 import ContainerResource
 import ContainerXPC
+import ContainerizationError
 import ContainerizationExtras
 import Foundation
 
@@ -58,6 +59,17 @@ public actor NetworkHarness: Sendable {
         }
 
         return reply
+    }
+
+    @Sendable
+    public func rename(_ message: XPCMessage) async throws -> XPCMessage {
+        guard let ipv4Address = message.string(key: NetworkKeys.ipv4Address.rawValue) else {
+            throw ContainerizationError(.invalidArgument, message: "no IPv4 address in message")
+        }
+        let macAddress = try message.string(key: NetworkKeys.macAddress.rawValue).map { try MACAddress($0) }
+        try await service.rename(
+            ipv4Address: IPv4Address(ipv4Address), macAddress: macAddress, hostname: message.hostname(), aliases: message.aliases())
+        return message.reply()
     }
 
     @Sendable

@@ -58,33 +58,43 @@ struct ClientProcessImpl: ClientProcess, Sendable {
     /// init process of the container.
     public let processId: String?
 
+    /// What the API server knows the container by, if it told, also when it is renamed.
+    private let instance: String?
+
     private let xpcClient: XPCClient
 
-    init(containerId: String, processId: String? = nil, xpcClient: XPCClient) {
+    init(containerId: String, processId: String? = nil, instance: String? = nil, xpcClient: XPCClient) {
         self.containerId = containerId
         self.processId = processId
+        self.instance = instance
         self.xpcClient = xpcClient
+    }
+
+    private func makeRequest(_ route: XPCRoute) -> XPCMessage {
+        let request = XPCMessage(route: route)
+        request.set(key: .id, value: containerId)
+        request.set(key: .processIdentifier, value: id)
+        if let instance {
+            request.set(key: .containerInstance, value: instance)
+        }
+        return request
     }
 
     /// Start the process.
     public func start() async throws {
-        let request = XPCMessage(route: .containerStartProcess)
-        request.set(key: .id, value: containerId)
-        request.set(key: .processIdentifier, value: id)
+        let request = makeRequest(.containerStartProcess)
 
         try await xpcClient.send(request)
     }
 
     /// Send a signal to the process.
     public func kill(_ signal: Int32) async throws {
-        try await xpcClient.send(Self.killRequest(containerId: containerId, processId: id, signal: signal))
+        try await xpcClient.send(killRequest(signal))
     }
 
-    static func killRequest(containerId: String, processId: String, signal: Int32) throws -> XPCMessage {
-        let request = XPCMessage(route: .containerKill)
-        request.set(key: .id, value: containerId)
-        request.set(key: .processIdentifier, value: processId)
-        request.set(key: .signal, value: try forwardedSignalName(signal))
+    func killRequest(_ signal: Int32) throws -> XPCMessage {
+        let request = makeRequest(.containerKill)
+        request.set(key: .signal, value: try Self.forwardedSignalName(signal))
         return request
     }
 
@@ -102,9 +112,7 @@ struct ClientProcessImpl: ClientProcess, Sendable {
 
     /// Resize the processes PTY if it has one.
     public func resize(_ size: Terminal.Size) async throws {
-        let request = XPCMessage(route: .containerResize)
-        request.set(key: .id, value: containerId)
-        request.set(key: .processIdentifier, value: id)
+        let request = makeRequest(.containerResize)
         request.set(key: .width, value: UInt64(size.width))
         request.set(key: .height, value: UInt64(size.height))
 
@@ -114,9 +122,7 @@ struct ClientProcessImpl: ClientProcess, Sendable {
     /// Wait for the process to exit. It keeps running if the API server crashes, so then wait again.
     public func wait() async throws -> Int32 {
         try await Self.retryingInterrupted {
-            let request = XPCMessage(route: .containerWait)
-            request.set(key: .id, value: containerId)
-            request.set(key: .processIdentifier, value: id)
+            let request = makeRequest(.containerWait)
 
             let response = try await xpcClient.send(request)
             let code = response.int64(key: .exitCode)

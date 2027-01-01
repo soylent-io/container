@@ -404,6 +404,36 @@ public actor NetworksService {
         return serviceState.configuration.plugin
     }
 
+    /// Gives the attachment of a running container the hostname and aliases of `options`. Does nothing if the
+    /// network doesn't know the attachment: it gets the names when the container starts again.
+    func rename(_ attachment: Attachment, to options: AttachmentOptions) async throws {
+        let id = attachment.network
+        guard let entry = serviceStates[id] else {
+            return
+        }
+        do {
+            // The names may be those of a container deleted just before, whose helper's session is still being closed.
+            try await Self.retryingExists {
+                try await entry.client.rename(
+                    ipv4Address: attachment.ipv4Address.address, macAddress: attachment.macAddress, hostname: options.hostname, aliases: options.aliases)
+            }
+        } catch let error as ContainerizationError where error.code == .notFound {
+            log.warning("no attachment to rename", metadata: ["network": "\(id)", "hostname": "\(options.hostname)", "error": "\(error)"])
+        }
+    }
+
+    /// Runs `body` again while it fails because something exists, for up to 2 seconds.
+    static func retryingExists(_ body: () async throws -> Void) async throws {
+        let deadline = ContinuousClock.now + .seconds(2)
+        while true {
+            do {
+                return try await body()
+            } catch let error as ContainerizationError where error.code == .exists && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(50))
+            }
+        }
+    }
+
     private static func getClient(configuration: NetworkConfiguration) throws -> ContainerNetworkClient.NetworkClient {
         NetworkClient(id: configuration.id, plugin: configuration.plugin)
     }

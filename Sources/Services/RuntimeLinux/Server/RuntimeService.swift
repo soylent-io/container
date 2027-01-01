@@ -137,7 +137,8 @@ public actor RuntimeService {
     /// Start the VM and the guest agent process for a container.
     ///
     /// - Parameters:
-    ///   - message: An XPC message with no parameters.
+    ///   - message: An XPC message with the following parameters:
+    ///     - id: The ID of the container in this service.
     ///
     /// - Returns: An XPC message with no parameters.
     @Sendable
@@ -164,6 +165,8 @@ public actor RuntimeService {
             try bundle.createLogFile()
 
             var config = try bundle.configuration
+            let hostname = Self.hostname(for: config)
+            config.id = try message.id()
 
             var kernel = try bundle.kernel
             // Built-in defaults keyed by arg name. Each is applied only if the user did not already
@@ -277,7 +280,7 @@ public actor RuntimeService {
                 memoryInBytes: config.resources.memoryInBytes + VMResources.guestMemoryOverhead
             )
             let container = try LinuxContainer(id, rootfs: rootfs, vmm: vmm, vm: vmResources, logger: self.log) { czConfig in
-                try Self.configureContainer(czConfig: &czConfig, config: config, dynamicEnv: dynamicEnv, log: self.log)
+                try Self.configureContainer(czConfig: &czConfig, config: config, hostname: hostname, dynamicEnv: dynamicEnv, log: self.log)
                 czConfig.interfaces = interfaces
                 czConfig.process.stdout = stdout
                 czConfig.process.stderr = stderr
@@ -290,7 +293,7 @@ public actor RuntimeService {
                     hostsEntries.append(
                         Hosts.Entry(
                             ipAddress: primaryIfaceAddr.address.description,
-                            hostnames: [czConfig.hostname ?? id],
+                            hostnames: [hostname],
                         ))
                 }
                 czConfig.hosts = Hosts(entries: hostsEntries)
@@ -1239,9 +1242,17 @@ public actor RuntimeService {
         }
     }
 
+    private static func hostname(for config: ContainerConfiguration) -> String {
+        let hostnameSource = config.networks.first?.options.hostname ?? config.id
+        return hostnameSource.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: true)
+            .first
+            .map { String($0) } ?? config.id
+    }
+
     private static func configureContainer(
         czConfig: inout LinuxContainer.Configuration,
         config: ContainerConfiguration,
+        hostname: String,
         dynamicEnv: [String: String] = [:],
         log: Logger? = nil,
     ) throws {
@@ -1316,11 +1327,7 @@ public actor RuntimeService {
             czConfig.sockets.append(socketConfig)
         }
 
-        let hostnameSource = config.networks.first?.options.hostname ?? config.id
-        czConfig.hostname =
-            hostnameSource.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: true)
-            .first
-            .map { String($0) } ?? config.id
+        czConfig.hostname = hostname
 
         if let dns = config.dns {
             czConfig.dns = DNS(

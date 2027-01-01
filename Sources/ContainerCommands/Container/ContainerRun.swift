@@ -171,7 +171,9 @@ extension Application {
 
                 exitCode = try await io.handleProcess(process: process, log: log)
             } catch {
-                try? await client.delete(id: id)
+                if await client.isCurrent(id: id, ck.0) {
+                    try? await client.delete(id: id)
+                }
                 if error is ContainerizationError {
                     throw error
                 }

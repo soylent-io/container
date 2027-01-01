@@ -113,20 +113,4 @@ struct ContainersServiceRenameTests {
             #expect(try bundle.kernel.path.path == path.appendingPathComponent("kernel.bin").path)
         }
     }
-
-    @Test
-    func renameRequiresStoppedContainer() async throws {
-        try await TemporaryStorage.withTempDir { root in
-            let appRoot = URL(fileURLWithPath: root.string)
-            try Fixture.createBundle(appRoot: appRoot, directory: "web", configuration: Fixture.configuration(id: "web"))
-            let runtime = FakeRuntime()
-            await runtime.leaveRunning("web")
-            let service = try await Fixture.makeService(appRoot: appRoot, runtimeHelpers: runtime.runtimeHelpers, remainingHelpers: ["web"])
-
-            await Fixture.expectError(.invalidState) { try await service.rename(id: "web", newId: "api") }
-            try await service.stop(id: "web", options: .default)
-            try await service.rename(id: "web", newId: "api")
-            #expect(try await service.list().map(\.id) == ["api"])
-        }
-    }
 }

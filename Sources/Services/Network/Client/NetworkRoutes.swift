@@ -19,6 +19,8 @@ public enum NetworkRoutes: String {
     case status = "com.apple.container.network/status"
     /// Allocates parameters for attaching a sandbox to the network.
     case allocate = "com.apple.container.network/allocate"
+    /// Changes the hostname and aliases of an allocation.
+    case rename = "com.apple.container.network/rename"
     /// Retrieves the allocation for a hostname.
     case lookup = "com.apple.container.network/lookup"
 }

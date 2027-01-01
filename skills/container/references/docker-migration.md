@@ -27,7 +27,8 @@ spelling.
 | `docker attach` | — | use `container exec -it <id> sh` |
 | `docker top` | — | `container exec <id> ps aux` |
 | `docker port` | — | `container inspect <id>` |
-| `docker rename`, `pause`, `unpause`, `wait`, `diff`, `update` | — | no equivalent |
+| `docker rename` | `container rename` | also while it runs; its hostname inside changes at the next start |
+| `docker pause`, `unpause`, `wait`, `diff`, `update` | — | no equivalent |
 
 There is no `--restart` policy flag on `container run`. Supervise long-running services with
 launchd on the host, or run them under an init system inside a container machine.

@@ -56,6 +56,13 @@ public struct Attachment: Codable, Sendable {
         self.variant = variant
     }
 
+    /// The attachment with another hostname.
+    public func renamed(to hostname: String) -> Attachment {
+        Attachment(
+            network: network, hostname: hostname, ipv4Address: ipv4Address, ipv4Gateway: ipv4Gateway, ipv6Address: ipv6Address,
+            macAddress: macAddress, mtu: mtu, variant: variant)
+    }
+
     enum CodingKeys: String, CodingKey {
         case network
         case hostname

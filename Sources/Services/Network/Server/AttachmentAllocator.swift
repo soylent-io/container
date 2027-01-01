@@ -64,7 +64,52 @@ actor AttachmentAllocator {
     @discardableResult
     func allocate(hostname: String, aliases: [DNSMatchRule] = []) async throws -> UInt32 {
         let hostname = AttachmentOptions.canonicalHostname(hostname)
+        let newAliases = try checkNames(hostname: hostname, aliases: aliases)
 
+        // Client is responsible for ensuring two containers don't use same hostname, so provide existing IP if hostname exists
+        let index: UInt32
+        if let existing = hostnames[hostname] {
+            index = existing
+        } else {
+            index = try allocator.allocate()
+            hostnames[hostname] = index
+        }
+
+        addAliases(newAliases, to: hostname)
+
+        return index
+    }
+
+    /// Give the host at `index` a new hostname and aliases, in place of those it has.
+    ///
+    /// - Returns: The canonical form of its previous hostname.
+    /// - Throws: `ContainerizationError` with code `.notFound` if no host has the index, and `.exists`,
+    ///   without changing any state, if another host has one of the names.
+    func rename(index: UInt32, to hostname: String, aliases: [DNSMatchRule]) throws -> String {
+        let hostname = AttachmentOptions.canonicalHostname(hostname)
+        guard let previous = hostnames.first(where: { $0.value == index })?.key else {
+            throw ContainerizationError(.notFound, message: "no attachment has the address \(IPv4Address(index))")
+        }
+        let previousAliases = removeNames(of: previous)
+        do {
+            guard hostnames[hostname] == nil else {
+                throw ContainerizationError(.exists, message: "hostname \(hostname) is already in use")
+            }
+            let newAliases = try checkNames(hostname: hostname, aliases: aliases)
+            hostnames[hostname] = index
+            addAliases(newAliases, to: hostname)
+        } catch {
+            hostnames[previous] = index
+            addAliases(previousAliases, to: previous)
+            throw error
+        }
+        return previous
+    }
+
+    /// Check that no other host has `hostname`, which is canonical, as an alias, or any of `aliases`.
+    ///
+    /// - Returns: The aliases that the host doesn't have yet.
+    private func checkNames(hostname: String, aliases: [DNSMatchRule]) throws -> [DNSMatchRule] {
         if hostnames[hostname] == nil, let owner = exactAliases[hostname], owner != hostname {
             throw ContainerizationError(.exists, message: "hostname \(hostname) is already an alias of \(owner)")
         }
@@ -93,17 +138,11 @@ actor AttachmentAllocator {
             }
             newAliases.append(rule)
         }
+        return newAliases
+    }
 
-        // Client is responsible for ensuring two containers don't use same hostname, so provide existing IP if hostname exists
-        let index: UInt32
-        if let existing = hostnames[hostname] {
-            index = existing
-        } else {
-            index = try allocator.allocate()
-            hostnames[hostname] = index
-        }
-
-        for rule in newAliases {
+    private func addAliases(_ aliases: [DNSMatchRule], to hostname: String) {
+        for rule in aliases {
             switch rule {
             case .exact:
                 exactAliases[rule.description] = hostname
@@ -111,20 +150,15 @@ actor AttachmentAllocator {
                 subtreeAliases[base] = hostname
             }
         }
-        aliasesByHostname[hostname, default: []].append(contentsOf: newAliases)
-
-        return index
+        aliasesByHostname[hostname, default: []].append(contentsOf: aliases)
     }
 
-    /// Free an allocated network address by hostname, along with the aliases registered for it.
+    /// Remove a canonical hostname and the aliases registered for it, which are returned.
     @discardableResult
-    func deallocate(hostname: String) async throws -> UInt32? {
-        let hostname = AttachmentOptions.canonicalHostname(hostname)
-        guard let index = hostnames.removeValue(forKey: hostname) else {
-            return nil
-        }
-
-        for rule in aliasesByHostname.removeValue(forKey: hostname) ?? [] {
+    private func removeNames(of hostname: String) -> [DNSMatchRule] {
+        hostnames.removeValue(forKey: hostname)
+        let aliases = aliasesByHostname.removeValue(forKey: hostname) ?? []
+        for rule in aliases {
             switch rule {
             case .exact:
                 exactAliases.removeValue(forKey: rule.description)
@@ -132,6 +166,18 @@ actor AttachmentAllocator {
                 subtreeAliases.removeValue(forKey: base)
             }
         }
+        return aliases
+    }
+
+    /// Free an allocated network address by hostname, along with the aliases registered for it.
+    @discardableResult
+    func deallocate(hostname: String) async throws -> UInt32? {
+        let hostname = AttachmentOptions.canonicalHostname(hostname)
+        guard let index = hostnames[hostname] else {
+            return nil
+        }
+
+        removeNames(of: hostname)
 
         try allocator.release(index)
         return index

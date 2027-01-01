@@ -62,8 +62,15 @@ public struct ContainersHarness: Sendable {
         let data = message.dataNoCopy(key: .dynamicEnv)
         let env = try data.map { try JSONDecoder().decode([String: String].self, from: $0) } ?? [:]
 
-        try await service.bootstrap(id: id, stdio: stdio, dynamicEnv: env)
-        return message.reply()
+        let instance = try await service.bootstrap(id: id, stdio: stdio, dynamicEnv: env)
+        return Self.processReply(to: message, instance: instance)
+    }
+
+    /// The reply that makes a process handle, which refers to `instance` from then on.
+    private static func processReply(to message: XPCMessage, instance: UUID) -> XPCMessage {
+        let reply = message.reply()
+        reply.set(key: .containerInstance, value: instance.uuidString)
+        return reply
     }
 
     @Sendable
@@ -115,7 +122,7 @@ public struct ContainersHarness: Sendable {
             )
         }
 
-        let exitStatus = try await service.wait(id: id, processID: processID)
+        let exitStatus = try await service.wait(id: id, processID: processID, instance: message.containerInstance())
         let reply = message.reply()
         reply.set(key: .exitCode, value: Int64(exitStatus.exitCode))
         reply.set(key: .exitedAt, value: exitStatus.exitedAt)
@@ -144,6 +151,7 @@ public struct ContainersHarness: Sendable {
         try await service.resize(
             id: id,
             processID: processID,
+            instance: message.containerInstance(),
             size: Terminal.Size(width: UInt16(width), height: UInt16(height))
         )
 
@@ -169,6 +177,7 @@ public struct ContainersHarness: Sendable {
         try await service.kill(
             id: id,
             processID: processID,
+            instance: message.containerInstance(),
             signal: try message.signal()
         )
         return message.reply()
@@ -227,14 +236,14 @@ public struct ContainersHarness: Sendable {
         let config = try message.processConfig()
         let stdio = message.stdio()
 
-        try await service.createProcess(
+        let instance = try await service.createProcess(
             id: id,
             processID: processID,
             config: config,
             stdio: stdio
         )
 
-        return message.reply()
+        return Self.processReply(to: message, instance: instance)
     }
 
     @Sendable
@@ -257,6 +266,7 @@ public struct ContainersHarness: Sendable {
         try await service.startProcess(
             id: id,
             processID: processID,
+            instance: message.containerInstance()
         )
 
         return message.reply()

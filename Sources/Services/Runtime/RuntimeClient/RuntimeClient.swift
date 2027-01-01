@@ -77,12 +77,15 @@ public struct RuntimeClient: Sendable {
 
 // Runtime Methods
 extension RuntimeClient {
+    /// Bootstrap the container. The runtime knows it by the ID of this client, which may differ from the one in
+    /// its bundle.
     public func bootstrap(
         stdio: [FileHandle?],
         networkBootstrapInfos: [NetworkBootstrapInfo],
         dynamicEnv: [String: String] = [:]
     ) async throws {
         let request = XPCMessage(route: RuntimeRoutes.bootstrap.rawValue)
+        request.set(key: RuntimeKeys.id.rawValue, value: self.id)
 
         for (i, h) in stdio.enumerated() {
             let key: RuntimeKeys = try {

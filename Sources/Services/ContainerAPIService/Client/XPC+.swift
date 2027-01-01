@@ -30,6 +30,8 @@ public enum XPCKeys: String {
     case newId
     // ID for a process.
     case processIdentifier
+    /// Identifies the container of a process handle, which may have been renamed since. Opaque to clients.
+    case containerInstance
     /// Container configuration key.
     case containerConfig
     /// Container options key.

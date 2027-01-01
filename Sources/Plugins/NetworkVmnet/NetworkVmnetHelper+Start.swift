@@ -105,6 +105,7 @@ extension NetworkVmnetHelper {
                     routes: [
                         NetworkRoutes.status.rawValue: XPCServer.route(harness.status),
                         NetworkRoutes.allocate.rawValue: harness.allocate,
+                        NetworkRoutes.rename.rawValue: XPCServer.route(harness.rename),
                         NetworkRoutes.lookup.rawValue: XPCServer.route(harness.lookup),
                     ],
                     log: log

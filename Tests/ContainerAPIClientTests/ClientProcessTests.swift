@@ -62,15 +62,14 @@ struct ClientProcessTests {
 
     @Test
     func killRequestEncodesSignalAsString() throws {
-        let request = try ClientProcessImpl.killRequest(
-            containerId: "container-id",
-            processId: "process-id",
-            signal: SIGUSR1
-        )
+        let process = ClientProcessImpl(
+            containerId: "container-id", processId: "process-id", instance: "instance", xpcClient: XPCClient(service: "test"))
+        let request = try process.killRequest(SIGUSR1)
 
         #expect(request.string(key: XPCMessage.routeKey) == XPCRoute.containerKill.rawValue)
         #expect(request.string(key: .id) == "container-id")
         #expect(request.string(key: .processIdentifier) == "process-id")
+        #expect(request.string(key: .containerInstance) == "instance")
         #expect(request.string(key: .signal) == "USR1")
     }
 

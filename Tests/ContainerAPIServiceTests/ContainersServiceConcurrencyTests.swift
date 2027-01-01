@@ -376,7 +376,10 @@ struct ContainersServiceConcurrencyTests {
                 await Fixture.expectError(.notFound) { try await operation.value() }
             }
 
-            // Nor is a container being deleted.
+            // Nor is a container being deleted, here with the helper that a failed start left.
+            await host.runtime.fail(.bootstrap("b"))
+            await host.runtime.fail(.deregister("b"))
+            await Fixture.expectError(.internalError) { try await host.bootstrap("b") }
             await host.runtime.hold(.deregister("b"))
             let secondDelete = Operation { try await host.service.delete(id: "b", force: false) }
             try await host.reached(.deregister("b"))

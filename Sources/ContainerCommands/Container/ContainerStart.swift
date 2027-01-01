@@ -107,7 +107,9 @@ extension Application {
 
                 exitCode = try await io.handleProcess(process: process, log: log)
             } catch {
-                try? await client.stop(id: container.id)
+                if await client.isCurrent(id: container.id, container.configuration) {
+                    try? await client.stop(id: container.id)
+                }
 
                 if error is ContainerizationError {
                     throw error
