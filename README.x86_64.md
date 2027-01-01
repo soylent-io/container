@@ -3,7 +3,7 @@
 This fork of [apple/container](https://github.com/apple/container) runs on Intel Macs with
 macOS 26: Linux `amd64` containers on Virtualization.framework. Upstream supports Apple silicon
 only. It uses the [soylent-io/containerization](https://github.com/soylent-io/containerization)
-fork, whose `README.x86_64.md` and `openspec/reference/intel-host/` hold the details.
+fork, whose `README.x86_64.md` and `openspec/reference/socktainer/` hold the details.
 
 ## Requirements
 
@@ -52,7 +52,7 @@ These apply on Apple silicon too.
   helper stops the interface on every exit, within a few seconds.
 
 Which of these changes are offered upstream, and in which PRs:
-[upstream.md](https://github.com/soylent-io/containerization/blob/socktainer/openspec/reference/intel-host/upstream.md).
+[upstream.md](https://github.com/soylent-io/containerization/blob/socktainer/openspec/reference/socktainer/upstream.md).
 
 ## Build
 
