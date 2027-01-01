@@ -1844,7 +1844,7 @@ public actor RuntimeService {
                 try await self.startSocketForwarders(attachment: attachment, publishedPorts: config.publishedPorts)
             }
             // Even without reclaim: the new run drops the limit a memory update set.
-            await self.resetMemoryReclaimState()
+            self.resetMemoryReclaimState()
             await self.restoreMemoryCeiling(reason: "container restarted")
         }
     }
