@@ -20,6 +20,7 @@ import ContainerPersistence
 import ContainerPlugin
 import ContainerXPC
 import ContainerizationError
+import ContainerizationExtras
 import Foundation
 import MachineAPIClient
 import SystemPackage
@@ -132,7 +133,10 @@ extension Application {
             // Now ping our friendly daemon. Fail if we don't get a response.
             do {
                 log.info("Testing access to container-apiserver...")
-                _ = try await ClientHealthCheck.ping(timeout: timeout)
+                // The timeout of `ping` doesn't end the wait for an API server that never replies.
+                _ = try await Timeout.abandon(after: timeout) { try await ClientHealthCheck.ping(timeout: nil) }
+            } catch is CancellationError {
+                throw ContainerizationError(.timeout, message: "no response from apiserver within \(timeout), check `container system logs`")
             } catch {
                 throw ContainerizationError(
                     .internalError,
