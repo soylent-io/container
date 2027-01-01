@@ -109,6 +109,29 @@ struct HelperReadinessTests {
         #expect(expired.value == 1)
     }
 
+    /// The caller may register the helper again.
+    @Test(arguments: [true, false])
+    func waitsUntilTheHelperIsRemoved(requestFails: Bool) async throws {
+        let removed = Counter()
+        let pending = PendingRequest()
+
+        await #expect(throws: HelperReadiness.Expired.self) {
+            try await HelperReadiness.awaitReady(
+                timeout: Self.timeout,
+                request: { try await pending.wait() },
+                expire: {
+                    pending.continuation.finish(throwing: requestFails ? ContainerizationError(.interrupted, message: "connection interrupted") : nil)
+                    do {
+                        try await Task.sleep(for: Self.timeout)
+                        removed.increment()
+                    } catch {}
+                }
+            )
+        }
+
+        #expect(removed.value == 1)
+    }
+
     @Test
     func passesOnTheRequestsOwnErrorWithoutExpiring() async throws {
         let expired = Counter()
