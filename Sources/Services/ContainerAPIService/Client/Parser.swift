@@ -190,6 +190,14 @@ public struct Parser {
         return resource
     }
 
+    public static func memoryReclaim(_ mode: String) throws -> ContainerConfiguration.MemoryReclaim {
+        guard let reclaim = ContainerConfiguration.MemoryReclaim(rawValue: mode) else {
+            let modes = ContainerConfiguration.MemoryReclaim.allCases.map(\.rawValue).joined(separator: ", ")
+            throw ContainerizationError(.invalidArgument, message: "invalid memory reclaim mode \(mode), expected one of: \(modes)")
+        }
+        return reclaim
+    }
+
     public static func allEnv(imageEnvs: [String], envFiles: [String], envs: [String]) throws -> [String] {
         var combined: [String] = []
         // Image config is untrusted. Bare env var names here must not be expanded from the host

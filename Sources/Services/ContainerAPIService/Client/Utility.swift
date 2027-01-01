@@ -285,6 +285,7 @@ public struct Utility {
         config.ssh = management.ssh
         config.readOnly = management.readOnly
         config.useInit = management.useInit
+        config.memoryReclaim = try Parser.memoryReclaim(management.memoryReclaim ?? containerSystemConfig.container.memoryReclaim)
 
         let caps = try Parser.capabilities(capAdd: management.capAdd, capDrop: management.capDrop)
         config.capAdd = caps.capAdd

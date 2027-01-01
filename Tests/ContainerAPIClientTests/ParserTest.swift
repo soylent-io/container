@@ -1621,6 +1621,12 @@ struct ParserTest {
         #expect(throws: ContainerizationError.self) { try Parser.memoryInBytes("1m") }
     }
 
+    @Test func memoryReclaimParsesModes() throws {
+        #expect(try Parser.memoryReclaim("off") == .off)
+        #expect(try Parser.memoryReclaim("balloon") == .balloon)
+        #expect(throws: ContainerizationError.self) { try Parser.memoryReclaim("always") }
+    }
+
     @Test func resourcesValidateExplicitValues() {
         #expect(throws: ContainerizationError.self) {
             try Parser.resources(cpus: 0, memory: nil, defaultCPUs: 2, defaultMemory: MemorySize("2g"))

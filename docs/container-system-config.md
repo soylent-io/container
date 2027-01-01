@@ -92,6 +92,7 @@ Defaults applied when `container run` / `container create` is invoked without `-
 |----------|------------|---------|----------------------------------------------------------------------------|
 | `cpus`   | `Int`      | `4`     | Default CPU count per container.                                           |
 | `memory` | [MemorySize](#memorysize-format) | `"1g"`  | Default RAM per container. |
+| `memoryReclaim` | `String` | `"off"` | Default for `--memory-reclaim`: `off`, or `balloon` to give memory an idle container doesn't use back to the host. |
 
 ### `[container.dns]`
 
