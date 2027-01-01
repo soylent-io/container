@@ -44,8 +44,11 @@ public protocol NetworkService: Sendable {
 
     /// Give the attachment that has `ipv4Address` a new hostname and aliases, in place of those it has.
     ///
-    /// - Throws: `.notFound` if no attachment has the address, and `.exists` if another has one of the names.
-    func rename(ipv4Address: IPv4Address, hostname: String, aliases: [String]) async throws
+    /// After the network's helper was started again, another attachment may have the IPv4 address: if `macAddress`
+    /// isn't nil, the attachment must not be known to have another.
+    ///
+    /// - Throws: `.notFound` if no attachment has the addresses, and `.exists` if another has one of the names.
+    func rename(ipv4Address: IPv4Address, macAddress: MACAddress?, hostname: String, aliases: [String]) async throws
 
     /// Look up a name on the network.
     ///
@@ -56,7 +59,7 @@ public protocol NetworkService: Sendable {
 }
 
 extension NetworkService {
-    public func rename(ipv4Address: IPv4Address, hostname: String, aliases: [String]) async throws {
+    public func rename(ipv4Address: IPv4Address, macAddress: MACAddress?, hostname: String, aliases: [String]) async throws {
         throw ContainerizationError(.unsupported, message: "the network can't rename attachments")
     }
 }

@@ -258,6 +258,93 @@ struct ContainersServiceRenameRunningTests {
         }
     }
 
+    /// A helper that stays registered may still run the VM from the bundle, also if it told how the container ended.
+    @Test(arguments: [nil, 7] as [Int64?], [false, true])
+    func leftoverHelperIsRemovedBeforeTheNextStart(exitCode: Int64?, autoRemove: Bool) async throws {
+        try await Self.withHost { host in
+            try host.add(Fixture.configuration(id: "api"))
+            if autoRemove {
+                try Fixture.autoRemove(at: host.bundle("api").path)
+            }
+            try host.bundle("api").setRuntimeRecord(.init(runtimeID: "web", instance: UUID(), isRenamed: true))
+            await host.runtime.leaveHelper("web", exitCode: exitCode ?? -1)
+            await host.runtime.fail(.deregister("web"))
+            let service = try await host.boot()
+            #expect(try await Self.container("api", in: service)?.status == .stopped)
+            #expect(host.bundle("api").runtimeRecord?.runtimeID == "web")
+            if let exitCode {
+                #expect(try await service.wait(id: "api", processID: "api").exitCode == Int32(exitCode))
+            }
+
+            // No second VM starts on its disk.
+            await host.runtime.fail(.deregister("web"))
+            await Fixture.expectError(.internalError) { try await service.bootstrap(id: "api", stdio: [], dynamicEnv: [:]) }
+            #expect(await host.runtime.helpers == ["web"])
+            #expect(host.bundle("api").runtimeRecord?.runtimeID == "web")
+
+            try await Self.start("api", in: service)
+            #expect(await host.runtime.helpers == ["api"])
+        }
+    }
+
+    @Test
+    func helperLeftByAFailedStartIsRemovedBeforeTheNext() async throws {
+        try await Self.withHost { host in
+            try host.add(Fixture.configuration(id: "web"))
+            let service = try await host.boot()
+            await host.runtime.fail(.bootstrap("web"))
+            await host.runtime.fail(.deregister("web"))
+            await Fixture.expectError(.internalError) { try await service.bootstrap(id: "web", stdio: [], dynamicEnv: [:]) }
+            #expect(await host.runtime.helpers == ["web"])
+            #expect(host.bundle("web").runtimeRecord?.runtimeID == "web")
+            try await service.rename(id: "web", newId: "api")
+            try await Self.start("api", in: service)
+            #expect(await host.runtime.helpers == ["api"])
+        }
+    }
+
+    /// The pod and its guest count as stopped, but its VM may still run.
+    @Test
+    func podWhoseHelperIsLeftDoesNotStart() async throws {
+        try await Self.withHost { host in
+            try host.add(Fixture.configuration(id: "pod"))
+            try host.add(Fixture.guestConfiguration(id: "guest", pod: "pod"))
+            await host.runtime.leaveHelper("pod")
+            await host.runtime.fail(.deregister("pod"))
+            let service = try await host.boot()
+            await host.runtime.fail(.deregister("pod"))
+            await Fixture.expectError(.internalError) { try await service.bootstrap(id: "pod", stdio: [], dynamicEnv: [:]) }
+            #expect(host.bundle("pod").runtimeRecord?.runtimeID == "pod")
+            #expect(await host.runtime.helpers == ["pod"])
+            for id in ["pod", "guest"] {
+                try await Self.start(id, in: service)
+            }
+            #expect(await host.runtime.helpers == ["pod"])
+        }
+    }
+
+    /// A container may get the ID of one of its processes as its name.
+    @Test(arguments: [false, true])
+    func processWithTheNewNameIsNotTheInitProcess(isGuest: Bool) async throws {
+        try await Self.withHost { host in
+            try host.add(Fixture.configuration(id: "pod"))
+            try host.add(isGuest ? Fixture.guestConfiguration(id: "web", pod: "pod") : Fixture.configuration(id: "web"))
+            let service = try await host.boot()
+            try await Self.start("pod", in: service)
+            let instance = try await service.bootstrap(id: "web", stdio: [], dynamicEnv: [:])
+            try await service.startProcess(id: "web", processID: "web", instance: instance)
+            try await service.rename(id: "web", newId: "exec")
+            try await service.kill(id: "web", processID: "exec", instance: instance, signal: "KILL")
+            #expect(await host.runtime.signals == [["web", "exec"]])
+            #expect(try await Self.container("exec", in: service)?.status == .running)
+            // The runtime knows the init process by the old name, and a new handle would take it for the new one.
+            let process = Fixture.configuration(id: "web").initProcess
+            for id in ["web", "exec"] {
+                await Fixture.expectError(.exists) { try await service.createProcess(id: "exec", processID: id, config: process, stdio: []) }
+            }
+        }
+    }
+
     /// The new container must not take the helper of the renamed one along.
     @Test
     func deletingContainerWithOldNameKeepsRenamedOne() async throws {

@@ -243,8 +243,12 @@ extension ContainerConfiguration {
         return config
     }
 
-    /// Moves an alias at or below the name `old` to the same place below `new`. Other aliases are kept.
+    /// Moves an alias at or below the name `old` to the same place below `new`. Other aliases are kept, and so
+    /// are all if `old` is a single label: an alias that ends with it needn't have to do with the container.
     private static func rebase(alias: String, from old: String, to new: String) -> String {
+        guard old.contains(".") else {
+            return alias
+        }
         let prefix = alias.hasPrefix(".") ? "." : ""
         let name = alias.dropFirst(prefix.count)
         let lowered = name.lowercased()

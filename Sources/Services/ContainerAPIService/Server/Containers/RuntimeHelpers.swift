@@ -51,16 +51,21 @@ struct RuntimeHelpers: Sendable {
                 try await offloaded {
                     var status: Int32 = 0
                     try ServiceManager.deregister(fullServiceLabel: label, status: &status)
-                    // It also fails for a helper that isn't registered.
-                    if status != 0, try ServiceManager.isRegistered(fullServiceLabel: label) {
-                        throw ContainerizationError(.internalError, message: "command `launchctl bootout \(label)` failed with status \(status)")
-                    }
+                    try checkRemoved(label, status: status, isRegistered: ServiceManager.isRegistered(fullServiceLabel: label))
                 }
             },
             connect: { id, runtime, guest in
                 try await RuntimeClient.create(id: id, runtime: runtime, guest: guest)
             }
         )
+    }
+
+    /// Fails if launchd still has the job after `bootout` ended with `status` and the wait for its removal. The status
+    /// doesn't tell: `bootout` also fails for a job that isn't registered, and can succeed while its process is exiting.
+    static func checkRemoved(_ label: String, status: Int32, isRegistered: Bool) throws {
+        guard !isRegistered else {
+            throw ContainerizationError(.internalError, message: "launchd didn't remove \(label): `launchctl bootout` ended with status \(status)")
+        }
     }
 
     /// Runs `work`, which waits for `launchctl`, off the threads that run tasks: several helpers may be

@@ -75,10 +75,8 @@ public actor ContainersService {
             run = nil
         }
 
-        /// What the runtime knows a process by: that of the init process is the ID of the container.
-        func runtimeProcessID(_ processID: String) -> String {
-            processID == snapshot.id ? runtimeID ?? processID : processID
-        }
+        /// What the runtime knows the init process by.
+        var initProcessID: String { runtimeID ?? snapshot.id }
 
         func getClient() throws -> RuntimeClient {
             guard let client else {
@@ -800,11 +798,12 @@ public actor ContainersService {
                 return state.instance
             }
 
-            if let previous = state.runtimeID, previous != id {
-                // Deregistering its helper failed when it stopped.
-                try? await self.runtimeHelpers.deregister(Self.fullLaunchdServiceLabel(runtimeName: config.runtimeHandler, instanceId: previous))
+            if let previous = state.runtimeID {
+                // Deregistering its helper failed when it stopped. Its VM may still run on the same disk.
+                try await self.runtimeHelpers.deregister(Self.fullLaunchdServiceLabel(runtimeName: config.runtimeHandler, instanceId: previous))
             }
             let runtimeID = try await self.assignRuntimeID(to: state)
+            state.runtimeID = runtimeID
             do {
                 try await self.runtimeHelpers.register(
                     self.runtimePlugins.first { $0.name == config.runtimeHandler }!, runtimeID, path)
@@ -815,7 +814,6 @@ public actor ContainersService {
 
                 state.run = try await self.registerRun(of: state)
                 state.client = runtimeClient
-                state.runtimeID = runtimeID
                 await self.setContainerState(id, state, context: context)
             } catch {
                 let label = Self.fullLaunchdServiceLabel(
@@ -823,8 +821,13 @@ public actor ContainersService {
                     instanceId: runtimeID
                 )
 
-                try? await self.runtimeHelpers.deregister(label)
-                await self.releaseRuntimeID(of: id)
+                do {
+                    try await self.runtimeHelpers.deregister(label)
+                    await self.releaseRuntimeID(of: id)
+                } catch {
+                    self.log.error("failed to deregister runtime service", metadata: ["id": "\(id)", "error": "\(error)"])
+                    await self.setContainerState(id, state, context: context)
+                }
                 throw error
             }
             return state.instance
@@ -859,6 +862,10 @@ public actor ContainersService {
         }
 
         let state = try self._getContainerState(id: id)
+        // Either is taken for the init process: by this service, or by the runtime.
+        guard processID != id, processID != state.initProcessID else {
+            throw ContainerizationError(.exists, message: "process \(processID) already exists in container \(id)")
+        }
         let client = try state.getClient()
         try await client.createProcess(
             processID,
@@ -868,17 +875,27 @@ public actor ContainersService {
         return state.instance
     }
 
-    /// The current IDs of process `processID` of container `id`, and of that container: if the caller has a
-    /// handle, those of the container `instance`, which was `id` when it got that.
-    private func currentIDs(id: String, processID: String, instance: UUID?) throws -> (id: String, processID: String) {
+    /// The state of container `id`: if the caller has a handle, of the container `instance`, which was `id` when it
+    /// got that.
+    private func currentState(id: String, instance: UUID?) throws -> ContainerState {
         guard let instance else {
-            return (id, processID)
+            return try self._getContainerState(id: id)
         }
         guard let current = self.id(of: instance) else {
             // Another container may have the ID now.
             throw Self.notFound(id: id)
         }
-        return (current, Self.isInitProcess(id: id, processID: processID) ? current : processID)
+        return try self._getContainerState(id: current)
+    }
+
+    /// Process `processID` of container `id`, as `currentState` finds that, and what the runtime knows it by.
+    private func process(
+        _ processID: String, of id: String, instance: UUID?
+    ) throws -> (state: ContainerState, client: RuntimeClient, isInit: Bool, runtimeProcessID: String) {
+        // Not by the current ID, which an exec process may have too after a rename.
+        let isInit = Self.isInitProcess(id: id, processID: processID)
+        let state = try self.currentState(id: id, instance: instance)
+        return (state, try state.getClient(), isInit, isInit ? state.initProcessID : processID)
     }
 
     /// Start a process in a container. This can either be a process created via
@@ -908,8 +925,7 @@ public actor ContainersService {
         }
 
         let isInit = Self.isInitProcess(id: id, processID: processID)
-        let id = try self.currentIDs(id: id, processID: processID, instance: instance).id
-        let isFound = try await self.withContainerLock(of: self._getContainerState(id: id).instance) { id, context in
+        let isFound = try await self.withContainerLock(of: self.currentState(id: id, instance: instance).instance) { id, context in
             var state = try await self.getContainerState(id: id, context: context)
 
             if state.snapshot.status == .running && isInit {
@@ -920,14 +936,13 @@ public actor ContainersService {
             }
 
             let client = try state.getClient()
-            let processID = isInit ? state.runtimeProcessID(id) : processID
             guard isInit else {
                 try await client.startProcess(processID)
                 return
             }
 
             do {
-                try await client.startProcess(processID)
+                try await client.startProcess(state.initProcessID)
 
                 try await self.trackExit(of: state, client: client)
 
@@ -1046,11 +1061,9 @@ public actor ContainersService {
             )
         }
 
-        let (id, processID) = try self.currentIDs(id: id, processID: processID, instance: instance)
-        let state = try self._getContainerState(id: id)
-        let client = try state.getClient()
+        let (state, client, isInit, runtimeProcessID) = try self.process(processID, of: id, instance: instance)
         do {
-            try await client.kill(state.runtimeProcessID(processID), signal: signal)
+            try await client.kill(runtimeProcessID, signal: signal)
         } catch {
             await syncResumed(state.instance, client: client)
             throw error
@@ -1059,7 +1072,7 @@ public actor ContainersService {
         // SIGKILL is guaranteed to terminate the target. When directed at the
         // container's init process, follow up with the same API-server cleanup
         // that `stop` performs.
-        if processID == id, (try? Signal(signal)) == .kill {
+        if isInit, (try? Signal(signal)) == .kill {
             try await handleContainerExit(of: state.instance, run: state.run)
         } else {
             await syncResumed(state.instance, client: client)
@@ -1184,10 +1197,8 @@ public actor ContainersService {
                 try await Task.sleep(for: .milliseconds(50))
             }
         }
-        let (id, processID) = try self.currentIDs(id: id, processID: processID, instance: instance)
-        let state = try self._getContainerState(id: id)
-        let client = try state.getClient()
-        return try await client.wait(state.runtimeProcessID(processID))
+        let (_, client, _, runtimeProcessID) = try self.process(processID, of: id, instance: instance)
+        return try await client.wait(runtimeProcessID)
     }
 
     /// Resize resizes the container's PTY if one exists.
@@ -1211,10 +1222,8 @@ public actor ContainersService {
             )
         }
 
-        let (id, processID) = try self.currentIDs(id: id, processID: processID, instance: instance)
-        let state = try self._getContainerState(id: id)
-        let client = try state.getClient()
-        try await client.resize(state.runtimeProcessID(processID), size: size)
+        let (_, client, _, runtimeProcessID) = try self.process(processID, of: id, instance: instance)
+        try await client.resize(runtimeProcessID, size: size)
     }
 
     // Get the logs for the container.
@@ -1918,7 +1927,7 @@ public actor ContainersService {
     /// `status` is known.
     private func recordEarlierExit(of state: ContainerState, client: RuntimeClient, status: ExitStatus? = nil) async {
         let id = state.snapshot.id
-        let runtimeID = state.runtimeProcessID(id)
+        let runtimeID = state.initProcessID
         guard let run = self.earlierRuns[state.instance], run.status == nil else { return }
         var status = status
         if status == nil {
@@ -1937,7 +1946,7 @@ public actor ContainersService {
         guard let run = state.run else { return }
         let log = self.log
         let id = state.snapshot.id
-        let runtimeID = state.runtimeProcessID(id)
+        let runtimeID = state.initProcessID
         try await self.exitMonitor.track(id: run.uuidString) {
             log.info("registering container with exit monitor", metadata: ["id": "\(id)"])
             let code = try await client.wait(runtimeID)

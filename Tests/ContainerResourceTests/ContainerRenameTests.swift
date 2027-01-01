@@ -73,6 +73,14 @@ struct ContainerConfigurationRenameTests {
     }
 
     @Test
+    func aliasesAreKeptWithABareHostname() throws {
+        let original = config(id: "test", hostnames: ["test"], aliases: ["api.example.test", ".example.test"])
+        let options = try #require(original.renamed(to: "prod", dnsDomain: nil).networks.first).options
+        #expect(options.hostname == "prod")
+        #expect(options.aliases == ["api.example.test", ".example.test"])
+    }
+
+    @Test
     func requestedAddressesAreKept() throws {
         var original = makeTestConfiguration(id: "web")
         let ipv4 = try IPv4Address("192.168.64.50")

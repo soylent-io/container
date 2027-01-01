@@ -533,7 +533,8 @@ public actor NetworksService {
         do {
             // The names may be those of a container deleted just before, whose helper's session is still being closed.
             try await Self.retryingExists {
-                try await entry.client.rename(ipv4Address: attachment.ipv4Address.address, hostname: options.hostname, aliases: options.aliases)
+                try await entry.client.rename(
+                    ipv4Address: attachment.ipv4Address.address, macAddress: attachment.macAddress, hostname: options.hostname, aliases: options.aliases)
             }
         } catch let error as ContainerizationError where error.code == .notFound {
             log.warning("no attachment to rename", metadata: ["network": "\(id)", "hostname": "\(options.hostname)", "error": "\(error)"])

@@ -147,11 +147,15 @@ public actor DefaultNetworkService: NetworkService {
     }
 
     @Sendable
-    public func rename(ipv4Address: IPv4Address, hostname: String, aliases: [String]) async throws {
+    public func rename(ipv4Address: IPv4Address, macAddress: MACAddress?, hostname: String, aliases: [String]) async throws {
         log.debug("enter", metadata: ["func": "\(#function)"])
         defer { log.debug("exit", metadata: ["func": "\(#function)"]) }
 
         let index = ipv4Address.value
+        // That of an address that is only reserved isn't known.
+        if let macAddress, let known = macAddresses[index], known != macAddress {
+            throw ContainerizationError(.notFound, message: "no attachment has the addresses \(ipv4Address) and \(macAddress)")
+        }
         let previous = try await allocator.rename(index: index, to: hostname, aliases: matchRules(aliases: aliases, hostname: hostname))
         var isAllocated = reservedHostnames.remove(previous) != nil
         if isAllocated {

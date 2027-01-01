@@ -100,12 +100,15 @@ extension NetworkClient {
         return (attachment, additionalData)
     }
 
-    /// Give the attachment that has `ipv4Address` a new hostname and aliases, in place of those it has.
+    /// Give the attachment that has `ipv4Address`, and `macAddress` if it isn't nil, a new hostname and aliases, in place of those it has.
     ///
-    /// Fails with `.notFound` if no attachment has the address, and with `.exists` if another has one of the names.
-    public func rename(ipv4Address: IPv4Address, hostname: String, aliases: [String]) async throws {
+    /// Fails with `.notFound` if no attachment has these addresses, and with `.exists` if another has one of the names.
+    public func rename(ipv4Address: IPv4Address, macAddress: MACAddress?, hostname: String, aliases: [String]) async throws {
         let request = XPCMessage(route: NetworkRoutes.rename.rawValue)
         request.set(key: NetworkKeys.ipv4Address.rawValue, value: ipv4Address.description)
+        if let macAddress {
+            request.set(key: NetworkKeys.macAddress.rawValue, value: macAddress.description)
+        }
         request.set(key: NetworkKeys.hostname.rawValue, value: hostname)
         try request.setAliases(aliases)
         try await createClient().send(request, responseTimeout: .seconds(10))

@@ -53,9 +53,9 @@ struct RenameAttachmentTests {
         let service = try await service()
         let attachment = try await allocate(service, "web.test.", aliases: ["db.test", "v1.web.test"])
         let address = attachment.ipv4Address.address
-        try await service.rename(ipv4Address: address, hostname: "api.test.", aliases: ["db.test", "v1.api.test"])
+        try await service.rename(ipv4Address: address, macAddress: nil, hostname: "api.test.", aliases: ["db.test", "v1.api.test"])
         // Again, as after a crash.
-        try await service.rename(ipv4Address: address, hostname: "api.test.", aliases: ["db.test", "v1.api.test"])
+        try await service.rename(ipv4Address: address, macAddress: nil, hostname: "api.test.", aliases: ["db.test", "v1.api.test"])
 
         for name in ["api.test.", "db.test.", "v1.api.test."] {
             let match = try #require(try await service.lookup(name: name))
@@ -76,21 +76,35 @@ struct RenameAttachmentTests {
         let address = try await allocate(service, "web.test.", aliases: ["db.test"]).ipv4Address.address
         try await allocate(service, "api.test.", aliases: ["cache.test"])
         for (hostname, aliases) in [("api.test.", []), ("cache.test.", []), ("new.test.", ["cache.test"]), ("new.test.", ["api.test"])] as [(String, [String])] {
-            await expectError(.exists) { try await service.rename(ipv4Address: address, hostname: hostname, aliases: aliases) }
+            await expectError(.exists) { try await service.rename(ipv4Address: address, macAddress: nil, hostname: hostname, aliases: aliases) }
         }
         for name in ["web.test.", "db.test."] {
             #expect(try await service.lookup(name: name)?.attachment.ipv4Address.address == address)
         }
         #expect(try await service.lookup(name: "new.test.") == nil)
         await expectError(.notFound) {
-            try await service.rename(ipv4Address: try IPv4Address("192.168.70.99"), hostname: "new.test.", aliases: [])
+            try await service.rename(ipv4Address: try IPv4Address("192.168.70.99"), macAddress: nil, hostname: "new.test.", aliases: [])
         }
+    }
+
+    /// The address of a container from before the network's helper was started again may belong to another one now.
+    @Test func attachmentOfAnotherContainerIsKept() async throws {
+        let service = try await service()
+        let attachment = try await allocate(service, "web.test.")
+        let address = attachment.ipv4Address.address
+        await expectError(.notFound) {
+            try await service.rename(ipv4Address: address, macAddress: try MACAddress("02:00:00:00:00:01"), hostname: "api.test.", aliases: [])
+        }
+        #expect(try await service.lookup(name: "web.test.")?.attachment.ipv4Address.address == address)
+        #expect(try await service.lookup(name: "api.test.") == nil)
+        try await service.rename(ipv4Address: address, macAddress: attachment.macAddress, hostname: "api.test.", aliases: [])
+        #expect(try await service.lookup(name: "api.test.")?.attachment.ipv4Address.address == address)
     }
 
     @Test func reservedAddressIsTakenUnderTheNewName() async throws {
         let address = try IPv4Address("192.168.70.50")
         let service = try await service(attached: [ReservedAttachment(hostname: "web.test.", ipv4Address: address, ipv6Address: nil)])
-        try await service.rename(ipv4Address: address, hostname: "api.test.", aliases: [])
+        try await service.rename(ipv4Address: address, macAddress: try MACAddress("02:00:00:00:00:01"), hostname: "api.test.", aliases: [])
         #expect(try await allocate(service, "web.test.").ipv4Address.address != address)
         #expect(try await allocate(service, "api.test.").ipv4Address.address == address)
     }
