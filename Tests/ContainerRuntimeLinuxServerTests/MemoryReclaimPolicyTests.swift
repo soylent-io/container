@@ -68,7 +68,7 @@ struct MemoryReclaimPolicyTests {
         // The balloon took it. With less than a step to spare, the next step takes it all, down to the headroom.
         let available: UInt64 = 300 * mib
         let decision = policy.step(&state, sample: sample(40, available: available, target: first), execSessions: 0, memory: memory(target: first))
-        let headroom = policy.headroom(size: size)
+        let headroom = policy.headroom(ceiling: size)
         guard case .set(let second, _) = decision else {
             Issue.record("expected a second shrink, got \(decision)")
             return
@@ -193,7 +193,7 @@ struct MemoryReclaimPolicyTests {
     @Test func toleratesSmallDipsBelowTheHeadroom() {
         // After shrinking, MemAvailable sits near the headroom; a dip under it is not pressure.
         let shrunk = 512 * mib
-        let headroom = policy.headroom(size: size)
+        let headroom = policy.headroom(ceiling: size)
         var state = MemoryReclaimPolicy.State(previous: sample(0, target: shrunk), idleSince: .seconds(0))
         let dip = sample(10, available: headroom - 4 * mib, target: shrunk)
         #expect(policy.step(&state, sample: dip, execSessions: 0, memory: memory(target: shrunk)) == .keep)
@@ -209,6 +209,30 @@ struct MemoryReclaimPolicyTests {
         let many = sample(20, refaults: 11 + 2 * policy.maxIdleRefaults, target: shrunk)
         #expect(policy.step(&state, sample: many, execSessions: 0, memory: memory(target: shrunk)).target == size)
         #expect(state.idleSince == nil)
+    }
+
+    @Test func startsOverAfterAGap() {
+        // A busy VM paused for an hour: its CPU time over the gap looks idle.
+        var state = MemoryReclaimPolicy.State(previous: sample(0))
+        #expect(policy.step(&state, sample: sample(3600, cpuUsec: 5_000_000), execSessions: 0, memory: memory()) == .keep)
+        #expect(state.idleSince == nil)
+    }
+
+    @Test func raisesATargetTheGuestCannotReach() {
+        // The balloon should hold 512 MiB, but gave back half, and the guest uses 600 MiB.
+        let shrunk = 512 * mib
+        var state = MemoryReclaimPolicy.State(previous: sample(0, target: shrunk), idleSince: .seconds(0))
+        var stuck = sample(30, available: 168 * mib, target: shrunk)
+        stuck.balloonBytes = 256 * mib
+        #expect(policy.step(&state, sample: stuck, execSessions: 0, memory: memory(target: shrunk)).target == (600 + 64) * mib)
+    }
+
+    @Test func scalesTheHeadroomWithALoweredCeiling() {
+        // Started with 64 GiB, then limited to about 1 GiB: 600 MiB available isn't pressure.
+        let limited = MemoryReclaimPolicy.Memory(size: 65536 * mib, ceiling: 1152 * mib, target: 1152 * mib)
+        var state = MemoryReclaimPolicy.State(previous: sample(0), idleSince: .seconds(0))
+        let idle = sample(30, available: 600 * mib, target: 1152 * mib, size: 65536 * mib)
+        #expect(policy.step(&state, sample: idle, execSessions: 0, memory: limited).target == 864 * mib)
     }
 
     @Test func ignoresContainersJoiningOrLeaving() {
@@ -249,7 +273,7 @@ struct MemoryReclaimPolicyTests {
         for t in stride(from: Int64(0), through: 30, by: 10) {
             last = policy.step(&state, sample: sample(t, target: ceiling), execSessions: 0, memory: memory(ceiling: ceiling))
         }
-        #expect(last.target == ceiling - 256 * mib)
+        #expect(last.target == ceiling - ceiling / 4)
 
         // A target above a lowered ceiling comes down to it.
         state = .init()

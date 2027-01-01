@@ -628,6 +628,8 @@ public actor RuntimeService {
                 try await self.resumeIfPaused()
                 let previous = await self.state
                 await self.setState(.stopping)
+                // Shutting down may take more memory than idling. Reclaim goes on if the VM outlives this container.
+                await self.restartMemoryReclaim(reason: "container stops")
 
                 let ctr = try await self.getContainer()
                 let (exitStatus, stopError) = await self.gracefulStopContainer(
@@ -1245,15 +1247,20 @@ public actor RuntimeService {
         self.memoryReclaimState = .init()
         self.log.info("starting idle memory reclaim", metadata: ["policy": "\(policy)"])
         self.memoryReclaimTask = Task { [weak self] in
-            let start = ContinuousClock.now
+            // Stops while the Mac sleeps, as the guest does.
+            let start = SuspendingClock.now
             while !Task.isCancelled {
                 guard let self else {
                     break
                 }
                 await self.reclaimMemory(policy: policy, start: start)
-                try? await Task.sleep(for: policy.sampleInterval)
+                try? await Task.sleep(for: policy.sampleInterval, clock: .suspending)
             }
         }
+    }
+
+    private func resetMemoryReclaimState() {
+        self.memoryReclaimState = .init()
     }
 
     private func cancelMemoryReclaim() {
@@ -1296,14 +1303,19 @@ public actor RuntimeService {
         PodContainer.memoryTarget(forLimit: self.memoryLimit ?? info.config.resources.memoryInBytes)
     }
 
-    /// Counts an exec session that is about to start, and gives a shrunk VM its memory back first.
-    private func execSessionStarted() async {
-        self.podExecSessions += 1
+    /// Gives a shrunk VM its memory back ahead of new work, and starts over. The caller holds `lock`.
+    private func restartMemoryReclaim(reason: String) async {
         guard self.memoryReclaimTask != nil else {
             return
         }
-        self.memoryReclaimState = .init()
-        await self.restoreMemoryCeiling(reason: "exec session started")
+        self.resetMemoryReclaimState()
+        await self.restoreMemoryCeiling(reason: reason)
+    }
+
+    /// Counts an exec session that is about to start, and gives a shrunk VM its memory back first.
+    private func execSessionStarted() async {
+        self.podExecSessions += 1
+        await self.restartMemoryReclaim(reason: "exec session started")
     }
 
     /// `execSessionStarted` for a guest's exec, under the host's `lock` so it can't interleave with a reclaim step.
@@ -1318,7 +1330,7 @@ public actor RuntimeService {
     }
 
     /// Samples the VM and moves its balloon target as `policy` decides.
-    private func reclaimMemory(policy: MemoryReclaimPolicy, start: ContinuousClock.Instant) async {
+    private func reclaimMemory(policy: MemoryReclaimPolicy, start: SuspendingClock.Instant) async {
         guard self.vmRunsUnpaused, let info = try? self.getContainer() else {
             // Paused or stopping: start over when it runs again.
             self.memoryReclaimState = .init()
@@ -1338,6 +1350,7 @@ public actor RuntimeService {
         await self.lock.withLock { [self] _ in
             // setMemory may have run, or the VM stopped, while sampling.
             guard await self.vmRunsUnpaused, await self.memoryReclaimTask != nil else {
+                await self.resetMemoryReclaimState()
                 return
             }
             do {
@@ -1395,7 +1408,7 @@ public actor RuntimeService {
 
     /// The pod's CPU and memory, summed over its containers. `nil` if the guest doesn't answer or
     /// leaves something out.
-    private static func sampleMemory(_ container: PodContainer, start: ContinuousClock.Instant, log: Logger) async -> MemoryReclaimPolicy.Sample? {
+    private static func sampleMemory(_ container: PodContainer, start: SuspendingClock.Instant, log: Logger) async -> MemoryReclaimPolicy.Sample? {
         let stats: [ContainerStatistics]
         do {
             // No IDs: the guest reports the containers it runs, leaving out stopped ones the pod still lists.
@@ -1409,7 +1422,7 @@ public actor RuntimeService {
             return nil
         }
         var sample = MemoryReclaimPolicy.Sample(
-            time: ContinuousClock.now - start, containers: [:], anonBytes: 0, memAvailableBytes: available, balloonBytes: balloon.sizeBytes ?? 0)
+            time: SuspendingClock.now - start, containers: [:], anonBytes: 0, memAvailableBytes: available, balloonBytes: balloon.sizeBytes ?? 0)
         for stat in stats {
             guard let cpu = stat.cpu, let memory = stat.memory else {
                 return nil
@@ -1778,6 +1791,7 @@ public actor RuntimeService {
         try await self.lock.withLock { [self] _ in
             try await Self.addAgain(id, to: try await self.podContext().pod, rootfs: rootfs, configuration: configuration)
             await self.guestAdded(id)
+            await self.restartMemoryReclaim(reason: "container \(id) joins")
         }
     }
 
@@ -1829,6 +1843,8 @@ public actor RuntimeService {
             if let attachment = previous.attachments.first {
                 try await self.startSocketForwarders(attachment: attachment, publishedPorts: config.publishedPorts)
             }
+            // Even without reclaim: the new run drops the limit a memory update set.
+            await self.resetMemoryReclaimState()
             await self.restoreMemoryCeiling(reason: "container restarted")
         }
     }

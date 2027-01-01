@@ -27,9 +27,9 @@ struct MemoryReclaimPolicy: Sendable, Equatable {
     var idleWindow: Duration = .seconds(300)
     /// CPU use, as a fraction of one core, below which the VM is idle.
     var idleCPU: Double = 0.02
-    /// The largest step down, as a fraction of the VM's memory.
+    /// The largest step down, as a fraction of the most the guest may have.
     var maxStepFraction: Double = 0.25
-    /// Memory the guest keeps available: `headroomFraction` of the VM, at least `minHeadroom`. A burst up to
+    /// Memory the guest keeps available: `headroomFraction` of the most it may have, at least `minHeadroom`. A burst up to
     /// this size between two samples fits without waiting for the balloon to deflate. It also holds the
     /// page cache that the containers and the guest agent run from.
     var minHeadroom: UInt64 = 64 << 20
@@ -43,6 +43,9 @@ struct MemoryReclaimPolicy: Sendable, Equatable {
     var minCacheDrop: UInt64 = 16 << 20
     /// The most file cache to drop from a container per sample, so that dropping ends soon after an idle period.
     var maxCacheDrop: UInt64 = 256 << 20
+
+    /// Samples further apart aren't compared: the VM was paused, or the sampling stuck.
+    var maxSampleGap: Duration { max(sampleInterval * 3, .seconds(30)) }
 
     /// A container's readings. All but the file cache only grow.
     struct Counters: Sendable, Equatable {
@@ -103,14 +106,14 @@ struct MemoryReclaimPolicy: Sendable, Equatable {
 
     private static let mib: UInt64 = 1 << 20
 
-    func headroom(size: UInt64) -> UInt64 {
-        max(minHeadroom, UInt64(Double(size) * headroomFraction))
+    func headroom(ceiling: UInt64) -> UInt64 {
+        max(minHeadroom, UInt64(Double(ceiling) * headroomFraction))
     }
 
     /// The decision for `sample`, or for a failed sample if `nil`. `execSessions` counts the exec
     /// sessions running in the VM.
     func step(_ state: inout State, sample: Sample?, execSessions: Int, memory: Memory) -> Decision {
-        switch activity(&state, sample: sample, execSessions: execSessions, headroom: headroom(size: memory.size)) {
+        switch activity(&state, sample: sample, execSessions: execSessions, headroom: headroom(ceiling: memory.ceiling)) {
         case .busy(let reason):
             return memory.target == memory.ceiling ? .keep : .set(target: memory.ceiling, reason: reason)
         case .quiet:
@@ -123,7 +126,7 @@ struct MemoryReclaimPolicy: Sendable, Equatable {
     /// File cache to drop from each container, for a guest that reports its free memory itself: all that wasn't
     /// used lately when the idle window ended, spread over samples. Then nothing for another `idleWindow`.
     func cacheToDrop(_ state: inout State, sample: Sample?, execSessions: Int, size: UInt64) -> [String: UInt64] {
-        guard case .idle(let sample) = activity(&state, sample: sample, execSessions: execSessions, headroom: headroom(size: size)) else {
+        guard case .idle(let sample) = activity(&state, sample: sample, execSessions: execSessions, headroom: headroom(ceiling: size)) else {
             return [:]
         }
         let cold = sample.containers.mapValues(\.inactiveFileBytes).filter { $0.value >= minCacheDrop }
@@ -157,7 +160,7 @@ struct MemoryReclaimPolicy: Sendable, Equatable {
         if sample.memAvailableBytes < headroom / 2 {
             return busy("MemAvailable \(sample.memAvailableBytes) is below half the headroom \(headroom)")
         }
-        guard let previous, sample.time > previous.time else {
+        guard let previous, sample.time > previous.time, sample.time - previous.time <= maxSampleGap else {
             // Nothing to compare with yet.
             state.idleSince = nil
             return .quiet
@@ -187,17 +190,19 @@ struct MemoryReclaimPolicy: Sendable, Equatable {
 
     /// The next target of an idle VM.
     private func shrink(_ sample: Sample, memory: Memory) -> Decision {
-        let headroom = headroom(size: memory.size)
-        // Wait for the balloon to reach the last target: until then MemAvailable overstates what's spare.
-        guard memory.target <= memory.ceiling, sample.balloonBytes >= memory.size - min(memory.size, memory.target) else {
+        let headroom = headroom(ceiling: memory.ceiling)
+        guard memory.target <= memory.ceiling else {
             return clamp(memory)
         }
 
         // What the guest can't give up: its kernel, agent and containers, measured rather than assumed.
         let used = memory.size - min(memory.size, sample.memAvailableBytes + sample.balloonBytes)
         let floor = roundUp(used + headroom)
-        let maxStep = roundUp(UInt64(Double(memory.size) * maxStepFraction))
-        let target = min(max(floor, memory.target - min(memory.target, maxStep)), memory.ceiling)
+        let maxStep = roundUp(UInt64(Double(memory.ceiling) * maxStepFraction))
+        // Don't go lower before the balloon reached the last target. The guest may be unable to, so still go up.
+        let reached = sample.balloonBytes >= memory.size - min(memory.size, memory.target)
+        let lowest = reached ? memory.target - min(memory.target, maxStep) : memory.target
+        let target = min(max(floor, lowest), memory.ceiling)
         let change = max(target, memory.target) - min(target, memory.target)
         guard change > 0, Double(change) >= Double(headroom) * slackFraction else {
             return .keep
