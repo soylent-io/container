@@ -84,7 +84,7 @@ jobs:
         include:
           - arch: x86_64
             shim: x86_64
-            runner: macos-15-intel
+            runner: macos-26-intel
           - arch: arm64
             shim: aarch64
             runner: macos-latest  # macos-15 jobs are often cancelled for lack of arm64 machines

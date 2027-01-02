@@ -1,6 +1,6 @@
 name: CI (Intel)
 
-# Builds and unit-tests container for x86_64 Macs on GitHub's macos-15-intel.
+# Builds and unit-tests container for x86_64 Macs on GitHub's macos-26-intel.
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -20,7 +20,7 @@ jobs:
   build:
     name: Build and unit-test (macOS x86_64)
     timeout-minutes: 120
-    runs-on: macos-15-intel
+    runs-on: macos-26-intel
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
